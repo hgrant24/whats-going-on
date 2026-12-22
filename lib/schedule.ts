@@ -211,6 +211,9 @@ export const EXPAND_DAYS = 56;
  * Turn undated repeating rows into one event per upcoming date.
  * Returns the dated occurrences plus the rows that couldn't be placed on dates.
  */
+/** An event on this many weekdays or more counts as "every day": shown once, not per day. */
+export const DAILY_MIN_DAYS = 5;
+
 export function expandRecurring(
   rows: Event[],
   today: string,
@@ -234,6 +237,14 @@ export function expandRecurring(
       parseSchedule(e.recurrenceRule) ?? (FULL_DAY_NAME.test(e.name) ? parseSchedule(e.name) : null);
     if (!schedule) {
       unplaced.push(e);
+      continue;
+    }
+
+    // Runs most days of the week (daily specials, a holiday light show): list
+    // it once under "Ongoing" instead of repeating it on every single day.
+    if (schedule.days.length >= DAILY_MIN_DAYS && !schedule.nth) {
+      const soon = Array.from({ length: 8 }, (_, i) => addDaysISO(today, i));
+      if (soon.some(d => inSeason(e, d, today))) unplaced.push(e);
       continue;
     }
 
