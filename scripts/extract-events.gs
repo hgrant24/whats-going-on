@@ -1,5 +1,5 @@
 /**
- * What's Going On — Event Extraction Script  v4
+ * What's Going On — Event Extraction Script  v5
  * Google Apps Script — paste into your Google Sheet via Extensions → Apps Script
  *
  * Handles three input types from the form:
@@ -16,6 +16,11 @@
  *  5. Function dropdown → authorizeDrive → Run → approve the Drive permission
  *     (REQUIRED for reading uploaded chalkboard/poster photos)
  *  6. Function dropdown → runNow → Run
+ *
+ * Upgrading from v4 (one row per week for weekly events)? After pasting this
+ * file and saving: Deploy → Manage deployments → ✏️ Edit → Version: New version
+ * → Deploy. Then Function dropdown → tidyUpEvents → Run (it makes a backup tab
+ * first; undoTidyUp puts everything back).
  *
  * If image submissions error with "You do not have permission to call
  * DriveApp.getFileById", run authorizeDrive once and approve the prompt.
@@ -295,7 +300,10 @@ ${pageText}
 
 Rules:
 - Extract ALL events: live music, trivia, open mic, karaoke, bingo, comedy, game nights, markets, themed nights, etc.
-- IMPORTANT — for RECURRING events (e.g. "Trivia every Tuesday 7pm"), return ONLY ONE object with isRecurring:true and weekday set (e.g. "Tuesday"). Do NOT list out individual dates — the system expands them automatically. This keeps your response short.
+- IMPORTANT — for events that repeat WEEKLY (e.g. "Trivia every Tuesday 7pm"), return ONLY ONE object with isRecurring:true, weekday set (e.g. "Tuesday") and startDate EMPTY. Do NOT list out individual dates — the site works them out. Put the day(s) in recurrenceRule too, plus any season or end date the page gives (e.g. "Every Saturday, Jan 30 – Mar 27, 2027", "Every Thursday through November 5"). If it runs on several days, ONE object with every day in recurrenceRule (e.g. "Every Friday & Saturday at 9 PM").
+- isRecurring is ONLY for things on a repeating weekly/monthly pattern. An event on one date, or a short run of specific dates, is NOT recurring — list each date as its own one-time event.
+- NAMES: use the plain event name exactly as the venue would say it, the same way every time — no day-of-week prefix ("WEDNESDAYS: Trivia" → "Trivia"), no dates in the name.
+- SKIP password-protected or members-only placeholder entries (titles starting "Protected:" or "Private:").
 - HAPPY HOURS & drink/food specials (e.g. "$1 oysters Mon–Fri 3–6", "half-price apps weekdays"): return ONE object per venue with category:"Happy Hour", isRecurring:true, weekday EMPTY (even if it runs on specific days), startDate empty, recurrenceRule holding the full day schedule (e.g. "Mon–Fri 3–6 PM"), and description listing the actual deals. Do NOT split a multi-day happy hour into per-day objects.
 - For ONE-TIME events with a specific date, set startDate and leave weekday empty.
 - YEAR: dates with only month+day — use ${year} unless that date already passed, then use ${parseInt(year) + 1}.
@@ -315,7 +323,7 @@ Return ONLY a JSON array, no markdown, no prose. Schema per object:
   "startTime": "HH:MM (24h) or empty",
   "endTime": "HH:MM (24h) or empty",
   "isRecurring": true|false,
-  "recurrenceRule": "e.g. Every Tuesday at 7 PM, or empty",
+  "recurrenceRule": "e.g. Every Tuesday at 7 PM — must name the day(s); or empty",
   "description": "1–2 sentences or empty",
   "cost": "Free | $X | empty",
   "ageFriendly": true|false|null,
@@ -347,7 +355,8 @@ Carefully read the image and extract ALL visible events:
 - Any community or recurring weekly/monthly events
 
 Rules:
-- IMPORTANT — for recurring events (e.g. "Every Tuesday"), return ONLY ONE object with isRecurring:true and weekday set (e.g. "Tuesday"). Do NOT list out individual dates — the system expands them automatically.
+- IMPORTANT — for events that repeat WEEKLY (e.g. "Every Tuesday"), return ONLY ONE object with isRecurring:true, weekday set (e.g. "Tuesday") and startDate EMPTY. Do NOT list out individual dates. Put the day(s) in recurrenceRule too, plus any end date shown (e.g. "Every Thursday through November 5").
+- NAMES: use the plain event name — no day-of-week prefix ("WEDNESDAYS: Trivia" → "Trivia").
 - HAPPY HOURS & drink/food specials: return ONE object per venue with category:"Happy Hour", isRecurring:true, weekday EMPTY, startDate empty, recurrenceRule holding the full day schedule (e.g. "Mon–Fri 3–6 PM"), and description listing the actual deals. Do NOT split a multi-day happy hour into per-day objects.
 - For ONE-TIME events with a specific date, set startDate and leave weekday empty.
 - YEAR: if only month+day shown, use ${year} unless past, then ${parseInt(year) + 1}.
@@ -366,7 +375,7 @@ Return ONLY a JSON array, no markdown, no prose. Schema per object:
   "startTime": "HH:MM (24h) or empty",
   "endTime": "HH:MM (24h) or empty",
   "isRecurring": true|false,
-  "recurrenceRule": "e.g. Every Tuesday at 7 PM, or empty",
+  "recurrenceRule": "e.g. Every Tuesday at 7 PM — must name the day(s); or empty",
   "description": "1–2 sentences or empty",
   "cost": "Free | $X | empty",
   "ageFriendly": true|false|null,
@@ -507,120 +516,517 @@ function callClaudeWithImage(base64, mimeType, sourceLabel, defaultTown) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
+// SHARED RULES — keep these in step with the website (lib/*.ts)
+// ═══════════════════════════════════════════════════════════════════════════
+
+const EASTERN = 'America/New_York';
+
+// A weekly event is stored ONCE (no start date, Recurring = Yes, rule like
+// "Every Wednesday"). The website turns that one row into upcoming dates, and
+// shows it only while its source keeps confirming it:
+const RECURRING_FRESH_DAYS        = 75;  // web pages (re-read every 1–5 weeks)
+const RECURRING_FRESH_DAYS_MANUAL = 120; // flyers / photos / typed notes (can't be re-read)
+const RECURRING_KEEP_DAYS         = 150; // after this long unconfirmed, the row is deleted
+
+// ── Areas ("hubs"): which towns belong to which page ───────────────────────
+const HUBS = [
+  { name: 'Bristol', towns: [
+      'bristol','warren','barrington','tiverton','little compton','newport','portsmouth',
+      'middletown','jamestown','providence','east providence','riverside','pawtucket',
+      'fall river','swansea','somerset','seekonk','rehoboth','wakefield',
+    ], domains: [] },
+  { name: 'Sagamore Beach', towns: [
+      'sagamore beach','sagamore','bourne','buzzards bay','onset','sandwich','plymouth',
+      'hyannis','barnstable','falmouth','mashpee','yarmouth','dennis','wareham','marion',
+      'mattapoisett','new bedford','cape cod','kingston','duxbury',
+    ], domains: ['gpubrestaurants.com','eastbaygrille.com','sandwichartsalliance.org','ciscokitchenbar.com'] },
+  { name: 'Somerville', towns: [
+      'somerville','cambridge','boston','medford','arlington','charlestown','allston',
+      'brighton','brookline','malden','everett',
+    ], domains: [] },
+  { name: 'Saratoga', towns: [
+      'saratoga springs','saratoga','lake george','ballston spa','glens falls',
+      'schuylerville','malta','clifton park','queensbury','wilton',
+    ], domains: [] },
+];
+const DEFAULT_HUB = 'Bristol';
+
+function normTown_(town) {
+  return (town || '').toString().toLowerCase()
+    .replace(/,\s*(ri|ma|ny|ct|nh|rhode island|massachusetts|new york)\.?\s*$/i, '')
+    .replace(/[^a-z ]+/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+// The area a town belongs to, or '' when it isn't on any list.
+function hubFromTown_(townRaw) {
+  const town = normTown_(townRaw);
+  if (!town) return '';
+  let best = '', bestLen = 0;
+  HUBS.forEach(function (hub) {
+    hub.towns.forEach(function (t) {
+      if ((town === t || town.indexOf(t + ' ') === 0 || town.slice(-(t.length + 1)) === ' ' + t) && t.length > bestLen) {
+        best = hub.name; bestLen = t.length;
+      }
+    });
+  });
+  return best;
+}
+
+function hubFromDomain_(src) {
+  const s = (src || '').toString().toLowerCase();
+  for (let i = 0; i < HUBS.length; i++) {
+    if (HUBS[i].domains.some(function (d) { return s.indexOf(d) !== -1; })) return HUBS[i].name;
+  }
+  return '';
+}
+
+function hubByName_(name) {
+  const n = (name || '').toString().trim().toLowerCase();
+  for (let i = 0; i < HUBS.length; i++) if (HUBS[i].name.toLowerCase() === n) return HUBS[i].name;
+  return '';
+}
+
+// Best single guess for one row on its own.
+function hubForRow(town, src) {
+  return hubFromTown_(town) || hubFromDomain_(src) || DEFAULT_HUB;
+}
+
+// ── Dates ──────────────────────────────────────────────────────────────────
+function todayIso_() { return Utilities.formatDate(new Date(), EASTERN, 'yyyy-MM-dd'); }
+
+function pad2_(n) { return ('0' + n).slice(-2); }
+
+// Any date cell → 'YYYY-MM-DD' ('' when blank or unreadable).
+function isoDate_(v) {
+  if (v instanceof Date) return Utilities.formatDate(v, EASTERN, 'yyyy-MM-dd');
+  const s = (v || '').toString().trim();
+  let m = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (m) return m[1] + '-' + pad2_(m[2]) + '-' + pad2_(m[3]);
+  m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+  if (m) return m[3] + '-' + pad2_(m[1]) + '-' + pad2_(m[2]);
+  return '';
+}
+
+function addDays_(iso, days) {
+  const p = iso.split('-').map(Number);
+  return new Date(Date.UTC(p[0], p[1] - 1, p[2] + days)).toISOString().slice(0, 10);
+}
+function weekdayOf_(iso) {
+  const p = iso.split('-').map(Number);
+  return new Date(Date.UTC(p[0], p[1] - 1, p[2])).getUTCDay();
+}
+function daysBetween_(a, b) {
+  const t = function (s) { const p = s.split('-').map(Number); return Date.UTC(p[0], p[1] - 1, p[2]); };
+  return Math.round((t(b) - t(a)) / 86400000);
+}
+
+// '7:00 PM' / '19:00' / '19:00:00' → '19:00' ('' when blank)
+function normTime_(v) {
+  const s = (v || '').toString().trim().toLowerCase();
+  const m = s.match(/^(\d{1,2}):(\d{2})(?::\d{2})?\s*(am|pm)?/);
+  if (!m) return '';
+  let h = parseInt(m[1], 10);
+  if (m[3] === 'pm' && h < 12) h += 12;
+  if (m[3] === 'am' && h === 12) h = 0;
+  return pad2_(h) + ':' + m[2];
+}
+
+// ── Which days does a rule run on? ─────────────────────────────────────────
+const DAY_NAMES = ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'];
+const DAY_IDX_  = { sun: 0, mon: 1, tue: 2, wed: 3, thu: 4, fri: 5, sat: 6 };
+// A real day name or abbreviation — NOT any word that merely starts with one
+// ("Sunset", "Monthly", "Friendly", "Wedding" must not count as days).
+const DAY_RE_ = '(sun|mon|tue|wed|thu|fri|sat)(?:day|sday|nesday|rsday|urday|s|rs|r)?s?\\.?';
+const FULL_DAY_NAME_ = /\b(sun|mon|tues|wednes|thurs|fri|satur)days?\b/i;
+
+// "Mon–Fri 3–6 PM", "Every Thursday", "Daily", "Weekends" → sorted day numbers (0 = Sunday)
+function parseDays_(text) {
+  const t = (text || '').toString().toLowerCase();
+  if (!t.trim()) return [];
+  if (/\b(daily|every ?day|all week|7 days)\b/.test(t)) return [0, 1, 2, 3, 4, 5, 6];
+  const days = {};
+  if (/\bweekdays?\b/.test(t)) [1, 2, 3, 4, 5].forEach(function (d) { days[d] = true; });
+  if (/\bweekends?\b/.test(t)) [0, 6].forEach(function (d) { days[d] = true; });
+
+  const range = new RegExp('\\b' + DAY_RE_ + '\\s*(?:[-\u2013\u2014]|to\\s|through\\s|thru\\s)\\s*' + DAY_RE_ + '\\b', 'g');
+  const consumed = [];
+  let m;
+  while ((m = range.exec(t))) {
+    let d = DAY_IDX_[m[1]];
+    const end = DAY_IDX_[m[2]];
+    if (d === undefined || end === undefined) continue;
+    days[d] = true;
+    let guard = 0;
+    while (d !== end && guard++ < 7) { d = (d + 1) % 7; days[d] = true; }
+    consumed.push([m.index, m.index + m[0].length]);
+  }
+  const single = new RegExp('\\b' + DAY_RE_ + '\\b', 'g');
+  while ((m = single.exec(t))) {
+    const pos = m.index;
+    if (consumed.some(function (c) { return pos >= c[0] && pos < c[1]; })) continue;
+    days[DAY_IDX_[m[1]]] = true;
+  }
+  return Object.keys(days).map(Number).sort(function (a, b) { return a - b; });
+}
+
+// → { days: [..], nth: [..] | null }, or null when the rule can't be put on
+// specific dates ("every other week", "monthly", no weekday at all).
+function parseSchedule_(rule) {
+  const t = (rule || '').toString().toLowerCase();
+  if (!t.trim()) return null;
+  if (/\b(every other|bi-?weekly|alternat|fortnight)/.test(t)) return null;
+  const days = parseDays_(t);
+  if (days.length === 0) return null;
+  const nth = [];
+  if (/\b(first|1st)\b/.test(t))  nth.push(1);
+  if (/\b(second|2nd)\b/.test(t)) nth.push(2);
+  if (/\b(third|3rd)\b/.test(t))  nth.push(3);
+  if (/\b(fourth|4th)\b/.test(t)) nth.push(4);
+  if (/\blast\b/.test(t))         nth.push(-1);
+  if (nth.length > 0) return { days: days, nth: nth };
+  if (/\bmonthly\b/.test(t)) return null;
+  return { days: days, nth: null };
+}
+
+function isNthWeekday_(iso, nth) {
+  const day = Number(iso.slice(8, 10));
+  if (nth.indexOf(Math.ceil(day / 7)) !== -1) return true;
+  if (nth.indexOf(-1) !== -1) return addDays_(iso, 7).slice(5, 7) !== iso.slice(5, 7);
+  return false;
+}
+
+// ── Seasons: "Every Saturday, Jan 30 – Mar 27, 2027", "through November 5" ──
+const MONTHS_ = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+const MONTH_RE_ = '(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\\.?';
+
+function isoYmd_(y, m, d) { return y + '-' + pad2_(m) + '-' + pad2_(d); }
+
+// The dates a repeating event is limited to: { start, end } (either may be
+// null), or null when the rule names no dates. `ref` (when the rule was
+// written) fills in a missing year.
+function ruleWindow_(rule, ref) {
+  const t = (rule || '').toString().toLowerCase();
+  if (!t.trim()) return null;
+  const re = new RegExp(
+    '\\b' + MONTH_RE_ + '\\s+(\\d{1,2})(?:st|nd|rd|th)?(?:\\s*[-\u2013\u2014]\\s*(\\d{1,2})(?:st|nd|rd|th)?(?![\\d:]|\\s*(?:am|pm)))?(?:,?\\s*(\\d{4}))?',
+    'g');
+  const hits = [];
+  let match;
+  while ((match = re.exec(t))) {
+    const m = MONTHS_[match[1]];
+    const y = match[4] ? Number(match[4]) : null;
+    hits.push({ m: m, d: Number(match[2]), y: y, pos: match.index });
+    if (match[3]) hits.push({ m: m, d: Number(match[3]), y: y, pos: match.index });
+  }
+  if (hits.length === 0) return null;
+
+  for (let i = hits.length - 1; i >= 0; i--) {
+    if (hits[i].y !== null) continue;
+    let later = null;
+    for (let j = i + 1; j < hits.length; j++) { if (hits[j].y !== null) { later = hits[j]; break; } }
+    if (later) hits[i].y = hits[i].m > later.m ? later.y - 1 : later.y;
+  }
+  const refYear = Number(ref.slice(0, 4));
+  for (let i = 0; i < hits.length; i++) {
+    if (hits[i].y !== null) continue;
+    if (i === 0) {
+      let best = refYear;
+      [refYear - 1, refYear, refYear + 1].forEach(function (y) {
+        if (Math.abs(daysBetween_(ref, isoYmd_(y, hits[0].m, hits[0].d))) <
+            Math.abs(daysBetween_(ref, isoYmd_(best, hits[0].m, hits[0].d)))) best = y;
+      });
+      hits[0].y = best;
+    } else {
+      hits[i].y = hits[i - 1].y;
+    }
+  }
+  for (let i = 1; i < hits.length; i++) {
+    const a = hits[i - 1], b = hits[i];
+    if (isoYmd_(b.y, b.m, b.d) < isoYmd_(a.y, a.m, a.d)) b.y = a.y + 1;
+  }
+  const first = hits[0], last = hits[hits.length - 1];
+  const firstISO = isoYmd_(first.y, first.m, first.d);
+  const lastISO  = isoYmd_(last.y, last.m, last.d);
+  if (hits.length >= 2) return { start: firstISO, end: lastISO };
+  const before = t.slice(0, first.pos);
+  if (/\b(through|thru|until|till|til|ends?|ending|to)\s*$/.test(before)) return { start: null, end: firstISO };
+  if (/\b(starting|starts?|from|beginning|begins?|since|after)\s*$/.test(before)) return { start: firstISO, end: null };
+  return { start: firstISO, end: firstISO };
+}
+
+// Months an event skips: "3rd Saturday of the month, no event in December"
+function skippedMonths_(rule) {
+  const t = (rule || '').toString().toLowerCase();
+  const out = [];
+  const re = new RegExp('\\b(?:no|not|except|excluding|skips?)\\b[^.;]{0,40}?\\b' + MONTH_RE_, 'g');
+  let m;
+  while ((m = re.exec(t))) out.push(MONTHS_[m[1]]);
+  return out;
+}
+
+function inSeason_(rule, ref, date) {
+  const w = ruleWindow_(rule, ref);
+  if (w) {
+    if (w.start && date < w.start) return false;
+    if (w.end && date > w.end) return false;
+  }
+  return skippedMonths_(rule).indexOf(Number(date.slice(5, 7))) === -1;
+}
+
+// ── "Is this the same event?" ──────────────────────────────────────────────
+// The same event comes back worded differently each time a page is read
+// ("Trivia", "Trivia Night", "WEDNESDAYS: Trivia").
+const STOP_WORDS_ = {};
+('the a an at with and of in on for to by live weekly every night nights hosted featuring feat ft presents ' +
+ 'day days week sunday monday tuesday wednesday thursday friday saturday ' +
+ 'sundays mondays tuesdays wednesdays thursdays fridays saturdays').split(' ').forEach(function (w) { STOP_WORDS_[w] = true; });
+
+function norm_(s) {
+  return (s || '').toString().toLowerCase().replace(/['\u2019]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+}
+
+// "WEDNESDAYS: Trivia" → "Trivia"
+function cleanName_(name) {
+  const n = (name || '').toString();
+  return n.replace(/^\s*(sun|mon|tues?|wed(nes)?|thu(rs)?|fri|sat(ur)?)days?\s*[:\-\u2013\u2014]\s*/i, '').trim() || n.trim();
+}
+
+// Password-protected / members-only pages a site leaks into its event feed.
+function isJunkName_(name) {
+  return /^\s*(protected|private)\s*:/i.test((name || '').toString());
+}
+
+function nameTokens_(name) {
+  const all = norm_(cleanName_(name)).split(' ').filter(Boolean);
+  const kept = all.filter(function (t) { return !STOP_WORDS_[t]; });
+  return kept.length > 0 ? kept : all;
+}
+
+// a, b: { name, startTime, category }
+function namesMatch_(a, b) {
+  const ta = nameTokens_(a.name), tb = nameTokens_(b.name);
+  const sa = {}, sb = {};
+  ta.forEach(function (t) { sa[t] = true; });
+  tb.forEach(function (t) { sb[t] = true; });
+  const ka = Object.keys(sa), kb = Object.keys(sb);
+  const small = ka.length <= kb.length ? ka : kb;
+  const bigSet = ka.length <= kb.length ? sb : sa;
+  const bigLen = Math.max(ka.length, kb.length);
+  if (small.length === 0) return false;
+  const shared = small.filter(function (t) { return bigSet[t]; }).length;
+  if (shared === small.length) {
+    if (small.length >= 2 || small.length === bigLen) return true;
+    const ca = normTime_(a.startTime), cb = normTime_(b.startTime);
+    return (!!ca && ca === cb) || norm_(a.category) === norm_(b.category);
+  }
+  return shared / (ka.length + kb.length - shared) >= 0.5;
+}
+
+function normVenue_(v) {
+  return norm_(v).replace(/\b(and|the)\b/g, ' ').replace(/\s+/g, ' ').trim();
+}
+function venuesMatch_(a, b) {
+  const va = normVenue_(a), vb = normVenue_(b);
+  if (!va || !vb) return va === vb;
+  return va === vb || va.indexOf(vb + ' ') === 0 || vb.indexOf(va + ' ') === 0;
+}
+function timesCompatible_(a, b) {
+  const ta = normTime_(a), tb = normTime_(b);
+  return !ta || !tb || ta === tb;
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
 // WRITE EVENTS
 // ═══════════════════════════════════════════════════════════════════════════
 
-// Dedup key: date + normalized name + normalized venue (punctuation/time-format
-// differences are ignored so near-duplicates collapse).
+// Dedup key: date + normalized name + normalized venue (punctuation, day
+// prefixes and time-format differences are ignored so near-duplicates collapse).
 function eventKey(venue, name, date) {
-  const d = (date instanceof Date)
-    ? Utilities.formatDate(date, 'America/New_York', 'yyyy-MM-dd')
-    : (date || '').toString().trim();
-  const norm = s => (s || '').toString().toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-  return d + '|' + norm(name) + '|' + norm(venue);
+  const d = isoDate_(date) || (date instanceof Date ? '' : (date || '').toString().trim());
+  return d + '|' + norm_(cleanName_(name)) + '|' + norm_(venue);
 }
 
-function buildExistingKeys(approvedSheet) {
+// What's already in the sheet: exact keys, plus the undated (weekly / ongoing)
+// rows with their row numbers so a re-scan can confirm them in place.
+function buildExistingIndex(approvedSheet) {
   const keys = new Set();
-  const vals = approvedSheet.getDataRange().getValues();
+  const undated = [];
+  const vals = approvedSheet.getDataRange().getDisplayValues();
   for (let i = 1; i < vals.length; i++) {
-    const k = eventKey(vals[i][1], vals[i][0], vals[i][4]);
-    if (k.length > 3) keys.add(k);
+    const name = (vals[i][0] || '').toString().trim();
+    if (!name) continue;
+    const date = isoDate_(vals[i][4]);
+    keys.add(eventKey(vals[i][1], name, date));
+    if (!date) {
+      undated.push({
+        row: i + 1, name: name, venue: vals[i][1], category: vals[i][3],
+        startTime: vals[i][5], endTime: vals[i][6], rule: vals[i][8],
+      });
+    }
   }
-  return keys;
+  return { keys: keys, undated: undated };
 }
 
-// Expand recurring weekly events into individual dated rows IN CODE
-// (instead of asking Claude to enumerate them — that blows the token budget).
 const WEEKDAY_MAP = {
   sunday: 0, sun: 0, monday: 1, mon: 1, tuesday: 2, tue: 2, tues: 2,
   wednesday: 3, wed: 3, thursday: 4, thu: 4, thur: 4, thurs: 4,
   friday: 5, fri: 5, saturday: 6, sat: 6,
 };
 
+// A weekday NAME (not a word that merely contains one) → 0–6, else null.
 function parseWeekday(value) {
   if (!value) return null;
-  const k = String(value).toLowerCase().trim();
+  const k = String(value).toLowerCase().trim().replace(/s$/, '');
   if (k in WEEKDAY_MAP) return WEEKDAY_MAP[k];
-  for (const key in WEEKDAY_MAP) {
-    if (k.indexOf(key) !== -1) return WEEKDAY_MAP[key];
+  const days = parseDays_(value);
+  return days.length ? days[0] : null;
+}
+
+// Weekly events are stored ONCE: no start date, and a rule that names the
+// day(s) — "Every Tuesday at 7 PM". The website works out the actual dates.
+// (Older versions wrote one row per week, which is what bloated the sheet.)
+function normalizeRecurring(events) {
+  const today = todayIso_();
+  return events.map(function (e) {
+    if (!e || !e.isRecurring) return e;
+    const copy = {};
+    for (const k in e) copy[k] = e[k];
+
+    // Happy hours: always one undated row per venue (own tab on the site)
+    if ((copy.category || '').toString().toLowerCase().trim() === 'happy hour') {
+      copy.startDate = '';
+      return copy;
+    }
+
+    let rule = (copy.recurrenceRule || '').toString().trim();
+    if (parseDays_(rule).length === 0) {
+      const wd = parseWeekday(copy.weekday);
+      if (wd !== null) rule = 'Every ' + DAY_NAMES[wd] + (rule ? ' (' + rule + ')' : '');
+    }
+    if (parseDays_(rule).length === 0) return copy; // no weekday known → leave as given
+
+    // "Starts in the future" must survive losing the start date
+    const start = isoDate_(copy.startDate);
+    if (start && start > addDays_(today, 7) && !ruleWindow_(rule, today)) {
+      const p = start.split('-').map(Number);
+      const month = ['January','February','March','April','May','June','July','August','September','October','November','December'][p[1] - 1];
+      rule += ' starting ' + month + ' ' + p[2] + ', ' + p[0];
+    }
+    copy.recurrenceRule = rule;
+    copy.startDate = '';
+    return copy;
+  });
+}
+
+// Kept so anything still calling the old name gets the new behaviour.
+function expandRecurringEvents(events) { return normalizeRecurring(events); }
+
+// Is this weekly/ongoing event already stored? Returns the stored entry.
+function findStoredWeekly_(undated, e, name) {
+  const mine = { name: name, startTime: e.startTime, category: e.category };
+  const exact = norm_(name);
+  for (let i = 0; i < undated.length; i++) {
+    const c = undated[i];
+    if (!venuesMatch_(c.venue, e.venue)) continue;
+    if (norm_(cleanName_(c.name)) === exact) return c;
+    if (timesCompatible_(c.startTime, e.startTime) && namesMatch_(c, mine)) return c;
+  }
+  // Same venue, same days, same name once filler words are dropped, but a
+  // different time → the venue moved it ("Trivia" 6 PM → "Trivia Night" 6:30).
+  const days = parseDays_(e.recurrenceRule).join(',');
+  const words = nameTokens_(name).slice().sort().join(' ');
+  if (days && words) {
+    for (let i = 0; i < undated.length; i++) {
+      const c = undated[i];
+      if (!venuesMatch_(c.venue, e.venue)) continue;
+      if (parseDays_(c.rule).join(',') !== days) continue;
+      if (nameTokens_(c.name).slice().sort().join(' ') === words) return c;
+    }
   }
   return null;
 }
 
-function expandRecurringEvents(events) {
-  const tz    = 'America/New_York';
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const end = new Date();
-  end.setMonth(end.getMonth() + MONTHS_AHEAD);
-
-  const out = [];
-  for (const e of events) {
-    // Happy hours stay as ONE undated recurring row (the site shows them on
-    // their own tab, grouped by venue) — never expand into dated occurrences.
-    const isHappyHour = (e.category || '').toString().toLowerCase().trim() === 'happy hour';
-    const wd = (e.isRecurring && !isHappyHour) ? parseWeekday(e.weekday || e.recurrenceRule) : null;
-
-    if (wd !== null) {
-      // Generate one occurrence per matching weekday from today through the window
-      const d = new Date(today);
-      while (d.getDay() !== wd) d.setDate(d.getDate() + 1);
-      let count = 0;
-      for (; d <= end && count < 20; d.setDate(d.getDate() + 7), count++) {
-        const copy = {};
-        for (const k in e) copy[k] = e[k];
-        copy.startDate = Utilities.formatDate(d, tz, 'yyyy-MM-dd');
-        out.push(copy);
-      }
-    } else {
-      // One-time event, or recurring with no clear weekday — keep as-is
-      out.push(e);
-    }
-  }
-  return out;
-}
-
-function writeEvents(approvedSheet, events, sourceUrl, submittedBy, existingKeys, location, townHint) {
-  const tz          = 'America/New_York';
-  const today       = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
-  const cutoff      = Utilities.formatDate(new Date(Date.now() - 86400000), tz, 'yyyy-MM-dd');
-  const townDefault = (townHint || location || DEFAULT_TOWN).trim();
+// Adds new events; for weekly events already stored, confirms them instead
+// (fresh "Last verified" date, and the time/rule if the venue changed them).
+// Returns { added, confirmed }.
+function writeEvents(approvedSheet, events, sourceUrl, submittedBy, index, location, townHint) {
+  const today       = todayIso_();
+  const cutoff      = addDays_(today, -1);
+  const townDefault = (townHint || location || DEFAULT_TOWN).toString().trim();
+  const confirmRows = {};
   let added = 0;
 
   for (const e of events) {
-    if (!e.name) continue;
-    // Require a date OR a recurring flag (undated recurring → "Always Happening")
-    if (!e.startDate && !e.isRecurring) continue;
-    if (e.startDate && e.startDate < cutoff) continue;
-    const key = eventKey(e.venue, e.name, e.startDate);
-    if (existingKeys.has(key)) continue;
-    existingKeys.add(key);
+    if (!e || !e.name) continue;
+    const name = cleanName_(e.name);
+    if (isJunkName_(e.name) || isJunkName_(name)) continue;
+    const startDate = isoDate_(e.startDate);
+    // Require a date OR a recurring flag (undated recurring → weekly / ongoing)
+    if (!startDate && !e.isRecurring) continue;
+    if (startDate && startDate < cutoff) continue;
+
+    const startTime = normTime_(e.startTime);
+    const endTime   = normTime_(e.endTime);
+    const rule      = (e.recurrenceRule || '').toString().trim();
+
+    if (!startDate) {
+      const stored = findStoredWeekly_(index.undated, e, name);
+      if (stored) {
+        if (stored.row) {
+          confirmRows[stored.row] = true;
+          const timeChanged = startTime && startTime !== normTime_(stored.startTime);
+          const ruleChanged = parseDays_(rule).length > 0 && rule.toLowerCase() !== (stored.rule || '').toString().trim().toLowerCase();
+          if (timeChanged || ruleChanged) {
+            const newTime = startTime || normTime_(stored.startTime);
+            const newEnd  = startTime ? endTime : normTime_(stored.endTime);
+            const newRule = parseDays_(rule).length > 0 ? rule : (stored.rule || '');
+            approvedSheet.getRange(stored.row, 6, 1, 4).setValues([[newTime, newEnd, 'Yes', newRule]]);
+            stored.startTime = newTime; stored.endTime = newEnd; stored.rule = newRule;
+          }
+        }
+        continue;
+      }
+    }
+
+    const key = eventKey(e.venue, name, startDate);
+    if (index.keys.has(key)) continue;
+    index.keys.add(key);
+
+    const town = (e.town || townDefault).toString().trim();
+    const hub  = hubByName_(location) || (location || '').toString().trim() ||
+                 hubFromTown_(town) || hubFromDomain_(sourceUrl) || hubFromTown_(townDefault) || DEFAULT_HUB;
 
     approvedSheet.appendRow([
-      (e.name            || '').trim(),
-      (e.venue           || '').trim(),
-      (e.town            || townDefault).trim(),
-      (e.category        || 'Other').trim(),
-      e.startDate        || '',
-      e.startTime        || '',
-      e.endTime          || '',
+      name,
+      (e.venue           || '').toString().trim(),
+      town,
+      (e.category        || 'Other').toString().trim(),
+      startDate,
+      startTime,
+      endTime,
       e.isRecurring      ? 'Yes' : 'No',
-      (e.recurrenceRule  || '').trim(),
-      (e.description     || '').trim(),
+      rule,
+      (e.description     || '').toString().trim(),
       sourceUrl,
       today,
       '',
-      (e.cost            || '').trim(),
+      (e.cost            || '').toString().trim(),
       e.ageFriendly === true ? 'Yes' : e.ageFriendly === false ? 'No' : '',
       e.outdoor     === true ? 'Yes' : e.outdoor     === false ? 'No' : '',
       '',
-      (submittedBy       || '').trim(),
-      (location          || '').trim(),
+      (submittedBy       || '').toString().trim(),
+      hub,
     ]);
+    if (!startDate) {
+      index.undated.push({ row: 0, name: name, venue: e.venue, category: e.category, startTime: startTime, endTime: endTime, rule: rule });
+    }
     added++;
   }
-  return added;
+
+  // Stamp "Last verified" (column L) on every weekly row the source still lists
+  const rows = Object.keys(confirmRows);
+  if (rows.length) approvedSheet.getRangeList(rows.map(function (r) { return 'L' + r; })).setValue(today);
+  return { added: added, confirmed: rows.length };
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -641,29 +1047,95 @@ function isStuckProcessing(status) {
 // MAIN PROCESSING LOOP
 // ═══════════════════════════════════════════════════════════════════════════
 
-// After this many weekly rechecks that add 0 NEW events, a URL source goes
-// dormant ('no') and is skipped to save Claude credits. Lower = more aggressive.
-const RESCAN_MAX_MISSES = 2;
+// After this many re-scans in a row that find NOTHING on the page, a URL source
+// goes dormant ('no') and is skipped to save Claude credits.
+const RESCAN_MAX_MISSES = 3;
+// Sources that only list weekly events are re-read about once a month.
+const MONTHLY_RESCAN_DAYS = 28;
 
 // Decide a source's re-scan policy after processing it:
-//  - image / notes-only (no URL) → 'no'  (static content; nothing new ever)
-//  - URL that produced events    → 'yes' (keep it active)
-//  - URL with N empty rechecks   → 'no'  (dormant; stops burning credits)
-function nextRescanPolicy(prev, url, wasRecheck, added) {
+//  - image / notes-only (no URL)      → 'no'      (static content; nothing new ever)
+//  - URL with dated one-off events    → 'yes'     (re-read every week — the lineup changes)
+//  - URL with only weekly events      → 'monthly' (re-read every ~4 weeks — it rarely changes)
+//  - URL that came up empty           → 'yes:N'   (retry weekly; dormant after N misses)
+// A re-scan that finds the same events again is a success, not a miss.
+function nextRescanPolicy(prev, url, wasRecheck, found, oneOffs) {
   if (!url) return 'no';
-  if (wasRecheck && added === 0) {
-    const misses = (parseInt((prev || '').split(':')[1], 10) || 0) + 1;
+  if (found === 0) {
+    if (!wasRecheck) return 'yes';
+    const misses = (parseInt((prev || '').toString().split(':')[1], 10) || 0) + 1;
     return misses >= RESCAN_MAX_MISSES ? 'no' : ('yes:' + misses);
   }
-  return 'yes';
+  return oneOffs > 0 ? 'yes' : 'monthly';
 }
 
-function processNewSubmissions() {
+// The date at the end of a 'done — … 2026-12-22' status ('' if none).
+function lastScanDate_(status) {
+  const m = (status || '').toString().match(/(\d{4}-\d{2}-\d{2})\s*$/);
+  return m ? m[1] : '';
+}
+
+// ── Working through a long queue ───────────────────────────────────────────
+// One run may only last ~6 minutes, so a big re-scan is done as a chain of
+// runs: each one stops at 5 minutes and books the next. The cap keeps a
+// runaway chain from eating the daily Apps Script allowance.
+const QUEUE_CHAIN_PROP = 'QUEUE_CHAIN';
+const QUEUE_CHAIN_MAX  = 12;
+
+function resetQueueChain_() {
+  PropertiesService.getScriptProperties().setProperty(QUEUE_CHAIN_PROP, '0');
+}
+
+function scheduleContinue_(delayMs) {
+  try {
+    const queued = ScriptApp.getProjectTriggers()
+      .some(function (t) { return t.getHandlerFunction() === 'continueQueue'; });
+    if (queued) return;
+    ScriptApp.newTrigger('continueQueue').timeBased().after(delayMs || 30 * 1000).create();
+  } catch (err) {
+    Logger.log('Could not book the next run (' + err + ') — the rest waits for the next trigger.');
+  }
+}
+
+// Fired by the one-off trigger that scheduleContinue_ books.
+function continueQueue() {
+  ScriptApp.getProjectTriggers().forEach(function (t) {
+    if (t.getHandlerFunction() === 'continueQueue') ScriptApp.deleteTrigger(t);
+  });
+  const props = PropertiesService.getScriptProperties();
+  const n = (parseInt(props.getProperty(QUEUE_CHAIN_PROP), 10) || 0) + 1;
+  if (n > QUEUE_CHAIN_MAX) {
+    Logger.log('Queue chain stopped after ' + QUEUE_CHAIN_MAX + ' runs — the rest waits for the next weekly run.');
+    return;
+  }
+  props.setProperty(QUEUE_CHAIN_PROP, String(n));
+  // Rows that errored are not retried inside a chain (they would be retried
+  // on every link); they get another go on the next ordinary run.
+  processNewSubmissions({ skipErrors: true });
+}
+
+function processNewSubmissions(opts) {
+  opts = opts || {};
+  // One run at a time: two overlapping runs would write duplicates.
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(5000)) {
+    Logger.log('Another run is in progress — trying again in 2 minutes.');
+    scheduleContinue_(2 * 60 * 1000);
+    return;
+  }
+  try {
+    processNewSubmissionsLocked_(opts);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function processNewSubmissionsLocked_(opts) {
   const ss            = SpreadsheetApp.getActiveSpreadsheet();
   const rawSheet      = getRawSheet(ss);
   ensureRawColumn(rawSheet, 'Location'); // so manual URL pastes can be hub-tagged too
   ensureRawColumn(rawSheet, 'Town');     // optional: override the default town for extraction
-  ensureRawColumn(rawSheet, 'Rescan');   // per-source re-scan policy (yes / yes:N / no)
+  ensureRawColumn(rawSheet, 'Rescan');   // per-source re-scan policy (yes / monthly / yes:N / no)
   const approvedSheet = getOrCreateApprovedSheet(ss);
   const processedCol  = getOrAddProcessedCol(rawSheet);
 
@@ -682,10 +1154,9 @@ function processNewSubmissions() {
   Logger.log('Columns — url:' + urlCol + ' notes:' + notesCol + ' image:' + imageCol +
     ' submittedBy:' + submittedByCol + ' location:' + locationCol);
 
-  const existingKeys = buildExistingKeys(approvedSheet);
-  const tz           = 'America/New_York';
-  const today        = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
-  let totalAdded = 0;
+  const index = buildExistingIndex(approvedSheet);
+  const today = todayIso_();
+  let totalAdded = 0, totalConfirmed = 0;
 
   // Build the work list. New submissions / errors / stuck-processing rows go
   // BEFORE 'recheck' rows, so a fresh submission is never starved behind the
@@ -700,18 +1171,21 @@ function processNewSubmissions() {
     if (st.startsWith('done')) continue;
     if (st.startsWith('held')) continue; // flood-guard rows wait for releaseHeld()
     if (st.startsWith('processing') && !isStuckProcessing(st)) continue;
+    if (opts.skipErrors && st.startsWith('error')) continue;
     work.push({ row: r, isRecheck: st.startsWith('recheck') });
   }
   work.sort(function (a, b) { return (a.isRecheck ? 1 : 0) - (b.isRecheck ? 1 : 0); });
 
   // Stop cleanly before Apps Script's ~6-minute hard limit — a hard kill leaves a
-  // row stuck on 'processing'. Anything left over runs on the next trigger.
+  // row stuck on 'processing'. Anything left over runs in the next link of the chain.
   const startTime  = Date.now();
   const MAX_RUN_MS = 5 * 60 * 1000;
+  let leftOver = 0;
 
   for (let w = 0; w < work.length; w++) {
     if (Date.now() - startTime > MAX_RUN_MS) {
-      Logger.log('Time budget reached — ' + (work.length - w) + ' row(s) left for the next run.');
+      leftOver = work.length - w;
+      Logger.log('Time budget reached — ' + leftOver + ' row(s) left; booking the next run.');
       break;
     }
     const row         = work[w].row;
@@ -772,23 +1246,29 @@ function processNewSubmissions() {
         }
       }
 
+      // Members-only / password-protected leftovers don't count as events
+      allEvents = allEvents.filter(function (e) { return e && e.name && !isJunkName_(e.name); });
+
       if (allEvents.length === 0) {
         const noInput = !url && !imageValue;
         rawSheet.getRange(row + 1, processedCol).setValue(
-          noInput ? 'done — 0 events (notes only, no extractable dates)' : 'done — 0 events found'
+          (noInput ? 'done — 0 events (notes only, no extractable dates) ' : 'done — 0 events found ') + today
         );
-        if (rescanCol !== -1) rawSheet.getRange(row + 1, rescanCol + 1).setValue(nextRescanPolicy(prevRescan, url, wasRecheck, 0));
+        if (rescanCol !== -1) rawSheet.getRange(row + 1, rescanCol + 1).setValue(nextRescanPolicy(prevRescan, url, wasRecheck, 0, 0));
         continue;
       }
 
-      // Expand recurring weekly events into individual dated rows (in code)
-      const expanded = expandRecurringEvents(allEvents);
-      Logger.log('  Expanded ' + allEvents.length + ' → ' + expanded.length + ' dated rows');
+      // Weekly events are stored once (undated); one-offs keep their date
+      const prepared = normalizeRecurring(allEvents);
+      const oneOffs  = prepared.filter(function (e) { return isoDate_(e.startDate) >= today; }).length;
 
-      const added = writeEvents(approvedSheet, expanded, url || imageValue || 'manual', submittedBy, existingKeys, location, townHint);
-      totalAdded += added;
-      rawSheet.getRange(row + 1, processedCol).setValue('done — ' + added + ' events added ' + today);
-      if (rescanCol !== -1) rawSheet.getRange(row + 1, rescanCol + 1).setValue(nextRescanPolicy(prevRescan, url, wasRecheck, added));
+      const res = writeEvents(approvedSheet, prepared, url || imageValue || 'manual', submittedBy, index, location, townHint);
+      totalAdded += res.added;
+      totalConfirmed += res.confirmed;
+      Logger.log('  → ' + res.added + ' added, ' + res.confirmed + ' still running');
+      rawSheet.getRange(row + 1, processedCol).setValue(
+        'done — ' + res.added + ' events added' + (res.confirmed ? ', ' + res.confirmed + ' confirmed' : '') + ' ' + today);
+      if (rescanCol !== -1) rawSheet.getRange(row + 1, rescanCol + 1).setValue(nextRescanPolicy(prevRescan, url, wasRecheck, allEvents.length, oneOffs));
     } catch (err) {
       Logger.log('  → Error: ' + err.message);
       rawSheet.getRange(row + 1, processedCol).setValue('error: ' + err.message.substring(0, 120));
@@ -797,7 +1277,8 @@ function processNewSubmissions() {
     if (w < work.length - 1) Utilities.sleep(2000);
   }
 
-  Logger.log('Finished. Total new events added: ' + totalAdded);
+  Logger.log('Finished. New events added: ' + totalAdded + ', weekly events confirmed: ' + totalConfirmed);
+  if (leftOver > 0) scheduleContinue_(30 * 1000);
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -805,39 +1286,50 @@ function processNewSubmissions() {
 // ═══════════════════════════════════════════════════════════════════════════
 
 function weeklyRecheck() {
-  const ss           = SpreadsheetApp.getActiveSpreadsheet();
-  const rawSheet     = getRawSheet(ss);
-  ensureRawColumn(rawSheet, 'Rescan');
-  const processedCol = getOrAddProcessedCol(rawSheet);
-  const data         = rawSheet.getDataRange().getValues();
-  const rescanCol    = findCol(data[0], 'rescan');
+  const ss   = SpreadsheetApp.getActiveSpreadsheet();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(60 * 1000);
+  try {
+    const rawSheet     = getRawSheet(ss);
+    ensureRawColumn(rawSheet, 'Rescan');
+    const processedCol = getOrAddProcessedCol(rawSheet);
+    const data         = rawSheet.getDataRange().getValues();
+    const rescanCol    = findCol(data[0], 'rescan');
+    const today        = todayIso_();
 
-  let queued = 0, skipped = 0;
-  for (let row = 1; row < data.length; row++) {
-    const status = (data[row][processedCol - 1] || '').toString().trim();
-    if (!status.startsWith('done')) continue;
-    const rescan = rescanCol !== -1 ? (data[row][rescanCol] || '').toString().trim().toLowerCase() : '';
-    if (rescan === 'no') { skipped++; continue; } // static/dormant source → skip to save credits
-    rawSheet.getRange(row + 1, processedCol).setValue('recheck');
-    queued++;
-  }
-  Logger.log('Weekly recheck: ' + queued + ' queued, ' + skipped + ' skipped (static/dormant).');
-
-  const approvedSheet = ss.getSheetByName(APPROVED_SHEET_NAME);
-  if (approvedSheet) {
-    const tz      = 'America/New_York';
-    const cutoff  = Utilities.formatDate(new Date(Date.now() - 2 * 86400000), tz, 'yyyy-MM-dd');
-    const rows    = approvedSheet.getDataRange().getValues();
-    const toDelete = [];
-    for (let i = rows.length - 1; i >= 1; i--) {
-      const date        = (rows[i][4] || '').toString().trim();
-      const isRecurring = (rows[i][7] || '').toString().trim().toLowerCase() === 'yes';
-      if (date && date < cutoff && !isRecurring) toDelete.push(i + 1);
+    let queued = 0, skipped = 0, notDue = 0;
+    for (let row = 1; row < data.length; row++) {
+      const status = (data[row][processedCol - 1] || '').toString().trim();
+      if (!status.startsWith('done')) continue;
+      const rescan = rescanCol !== -1 ? (data[row][rescanCol] || '').toString().trim().toLowerCase() : '';
+      const policy = rescan.split(':')[0];
+      if (policy === 'no') { skipped++; continue; } // static/dormant source → skip to save credits
+      if (policy === 'monthly') {
+        const last = lastScanDate_(status);
+        if (last && daysBetween_(last, today) < MONTHLY_RESCAN_DAYS) { notDue++; continue; }
+      }
+      rawSheet.getRange(row + 1, processedCol).setValue('recheck');
+      queued++;
     }
-    toDelete.forEach(r => approvedSheet.deleteRow(r));
-    if (toDelete.length) Logger.log('Purged ' + toDelete.length + ' past events.');
+    Logger.log('Weekly recheck: ' + queued + ' queued, ' + notDue + ' monthly sources not due yet, ' +
+      skipped + ' skipped (static/dormant).');
+
+    // Housekeeping: drop events that are over, and weekly rows nobody has confirmed in months
+    const approvedSheet = ss.getSheetByName(APPROVED_SHEET_NAME);
+    if (approvedSheet) {
+      const all = approvedSheet.getDataRange().getDisplayValues();
+      if (all.length > 1) {
+        const res = tidyRows_(all[0], all.slice(1), today, { collapse: false });
+        rewriteApproved_(approvedSheet, res.rows);
+        Logger.log('Housekeeping: ' + res.stats.before + ' → ' + res.stats.after + ' rows (' + res.stats.over +
+          ' finished, ' + res.stats.stale + ' stale, ' + res.stats.duplicates + ' duplicates, ' + res.stats.junk + ' junk).');
+      }
+    }
+  } finally {
+    lock.releaseLock();
   }
 
+  resetQueueChain_();
   processNewSubmissions();
 }
 
@@ -858,6 +1350,7 @@ function setupTriggers() {
 
 function onFormSubmitHandler(e) {
   Utilities.sleep(2000);
+  resetQueueChain_();
   processNewSubmissions();
 }
 
@@ -884,6 +1377,7 @@ function processQueuedSubmissions() {
   ScriptApp.getProjectTriggers().forEach(t => {
     if (t.getHandlerFunction() === 'processQueuedSubmissions') ScriptApp.deleteTrigger(t);
   });
+  resetQueueChain_();
   processNewSubmissions();
 }
 
@@ -1162,46 +1656,80 @@ function townSlug(town) {
   return (town || '').toString().toLowerCase().trim().replace(/\s+/g, '-');
 }
 
-// Next-7-days events for a hub (same hub-matching rule as the website)
+// This week's events for a hub — the same list the website shows: dated events
+// in the next 7 days, plus weekly events placed on their days, minus duplicates.
 function gatherUpcomingEvents(town) {
   const ss       = SpreadsheetApp.getActiveSpreadsheet();
   const approved = getOrCreateApprovedSheet(ss);
-  const rows     = approved.getDataRange().getValues();
-  const h        = rows[0];
-  const col = name => h.findIndex(x => x.toString().trim().toLowerCase() === name);
-  const ci = {
-    name: col('event name'), venue: col('venue'), town: col('town'), date: col('start date'),
-    st: col('start time'), et: col('end time'), rec: col('recurring?'), desc: col('description'), loc: col('location'),
-  };
-  const tz    = 'America/New_York';
-  const today = Utilities.formatDate(new Date(), tz, 'yyyy-MM-dd');
-  const end   = Utilities.formatDate(new Date(Date.now() + 7 * 86400000), tz, 'yyyy-MM-dd');
+  const rows     = approved.getDataRange().getDisplayValues();
+  const ci       = approvedCols_(rows[0]);
+  const today    = todayIso_();
+  const end      = addDays_(today, 7);
+  const want     = (town || '').toString().trim().toLowerCase();
 
   const evs = [];
   for (let i = 1; i < rows.length; i++) {
-    const loc   = (rows[i][ci.loc] || '').toString().trim();
-    const inHub = loc ? (loc.toLowerCase() === town.toLowerCase()) : (town.toLowerCase() === 'bristol');
-    if (!inHub) continue;
-    let date = rows[i][ci.date];
-    if (date instanceof Date) date = Utilities.formatDate(date, tz, 'yyyy-MM-dd');
-    date = (date || '').toString().trim();
-    if (!date || date < today || date > end) continue;
-    evs.push({
-      name: (rows[i][ci.name] || '').toString(), venue: (rows[i][ci.venue] || '').toString(),
-      town: (rows[i][ci.town] || '').toString(), startDate: date,
-      startTime: fmtCell(rows[i][ci.st]), endTime: fmtCell(rows[i][ci.et]),
-      isRecurring: (rows[i][ci.rec] || '').toString().toLowerCase() === 'yes',
-      description: (rows[i][ci.desc] || '').toString(),
-    });
+    const r    = rows[i];
+    const name = cleanName_(r[ci.name]);
+    if (!name || isJunkName_(r[ci.name])) continue;
+    const hub = (r[ci.loc] || '').toString().trim() || hubForRow(r[ci.town], r[ci.src]);
+    if (hub.toLowerCase() !== want) continue;
+
+    const base = {
+      name: name, venue: (r[ci.venue] || '').toString(), town: (r[ci.town] || '').toString(),
+      category: (r[ci.cat] || '').toString(),
+      startTime: normTime_(r[ci.st]), endTime: normTime_(r[ci.et]),
+      description: (r[ci.desc] || '').toString(),
+    };
+    const isRecurring = /^(yes|true|y)$/i.test((r[ci.rec] || '').toString().trim());
+    const date = isoDate_(r[ci.date]);
+
+    if (date) {
+      if (date < today || date > end) continue;
+      const ev = {}; for (const k in base) ev[k] = base[k];
+      ev.startDate = date; ev.isRecurring = isRecurring;
+      evs.push(ev);
+      continue;
+    }
+
+    // Undated → a weekly event (happy hours have their own tab on the site)
+    if (!isRecurring || base.category.trim().toLowerCase() === 'happy hour') continue;
+    const rule     = (r[ci.rule] || '').toString();
+    const verified = isoDate_(r[ci.verified]);
+    const src      = (r[ci.src] || '').toString().toLowerCase();
+    const rereadable = /^https?:\/\//.test(src) && src.indexOf('drive.google.com') === -1;
+    if (verified && daysBetween_(verified, today) > (rereadable ? RECURRING_FRESH_DAYS : RECURRING_FRESH_DAYS_MANUAL)) continue;
+    const sched = parseSchedule_(rule) || (FULL_DAY_NAME_.test(name) ? parseSchedule_(name) : null);
+    if (!sched) continue;
+    for (let d = 0; d <= 7; d++) {
+      const day = addDays_(today, d);
+      if (sched.days.indexOf(weekdayOf_(day)) === -1) continue;
+      if (sched.nth && !isNthWeekday_(day, sched.nth)) continue;
+      if (!inSeason_(rule, verified || today, day)) continue;
+      const ev = {}; for (const k in base) ev[k] = base[k];
+      ev.startDate = day; ev.isRecurring = true;
+      evs.push(ev);
+    }
   }
-  // Collapse near-duplicates (same date + name + venue, punctuation/time-format ignored)
-  const norm = s => (s || '').toString().toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
-  const seen = {}, unique = [];
-  evs.forEach(e => {
-    const k = e.startDate + '|' + norm(e.name) + '|' + norm(e.venue);
-    if (!seen[k]) { seen[k] = true; unique.push(e); }
+
+  // Collapse duplicates: same day and venue, times don't conflict, names say the same thing
+  const unique = [];
+  evs.forEach(function (e) {
+    for (let i = 0; i < unique.length; i++) {
+      const u = unique[i];
+      if (u.startDate !== e.startDate || !venuesMatch_(u.venue, e.venue)) continue;
+      if (!timesCompatible_(u.startTime, e.startTime) || !namesMatch_(u, e)) continue;
+      // keep the fuller listing; a one-time listing beats a weekly one
+      if (!u.startTime && e.startTime) { u.startTime = e.startTime; u.endTime = e.endTime; }
+      if (!u.description && e.description) u.description = e.description;
+      if (!e.isRecurring) u.isRecurring = false;
+      return;
+    }
+    unique.push(e);
   });
-  unique.sort((a, b) => (a.startDate + a.startTime).localeCompare(b.startDate + b.startTime));
+  unique.sort(function (a, b) {
+    return (a.startDate + (a.startTime || '99:99') + a.name).localeCompare(b.startDate + (b.startTime || '99:99') + b.name);
+  });
   return unique;
 }
 
@@ -1377,12 +1905,12 @@ function sendWeeklyTest() {
 // MANUAL HELPERS
 // ═══════════════════════════════════════════════════════════════════════════
 
-function runNow()      { processNewSubmissions(); }
+function runNow()      { resetQueueChain_(); processNewSubmissions(); }
 function resetErrors() { _resetRows(s => s.startsWith('error') || isStuckProcessing(s)); }
 
 /** Clear rows that finished with 0 events (e.g. short notes wrongly skipped) → retry them. */
-function resetEmpty()  { _resetRows(s => /0 events/i.test(s)); }
-function releaseHeld() { _resetRows(s => s.startsWith('held')); processNewSubmissions(); }
+function resetEmpty()  { _resetRows(s => /— 0 events (found|\()/i.test(s)); }
+function releaseHeld() { _resetRows(s => s.startsWith('held')); resetQueueChain_(); processNewSubmissions(); }
 
 // One-time cleanup: delete duplicate rows already in the Approved Events tab
 // (same date + name + venue, ignoring punctuation/time-format). Keeps the first.
@@ -1403,52 +1931,413 @@ function dedupeApprovedEvents() {
   Logger.log('Removed ' + toDelete.length + ' duplicate event rows.');
 }
 
-// ── One-time migration: tag every existing Approved Events row with its hub ──
-// Classifies by TOWN first (most reliable), then by Source-link domain for rows
-// whose town is "Other"/blank. Anything unmatched → Bristol (the default hub).
-// Safe to re-run anytime. Add towns/domains below as you grow. Run: backfillLocations
-const SAGAMORE_TOWNS = [
-  'sagamore beach','sagamore','bourne','buzzards bay','onset','sandwich','plymouth',
-  'hyannis','barnstable','falmouth','mashpee','yarmouth','dennis','wareham','marion',
-  'mattapoisett','new bedford','cape cod',
-];
-const BRISTOL_TOWNS = [
-  'bristol','warren','barrington','tiverton','little compton','newport','portsmouth',
-  'middletown','jamestown','providence','east providence','riverside',
-];
-const HUB_BY_DOMAIN = {
-  'gpubrestaurants.com':      'Sagamore Beach',
-  'eastbaygrille.com':        'Sagamore Beach',
-  'sandwichartsalliance.org': 'Sagamore Beach',
-  'ciscokitchenbar.com':      'Sagamore Beach',
-};
+// ═══════════════════════════════════════════════════════════════════════════
+// KEEPING THE "Approved Events" TAB TIDY
+// ═══════════════════════════════════════════════════════════════════════════
 
-function hubForRow(town, src) {
-  const t = (town || '').toString().toLowerCase();
-  if (SAGAMORE_TOWNS.some(x => t.indexOf(x) !== -1)) return 'Sagamore Beach';
-  if (BRISTOL_TOWNS.some(x => t.indexOf(x) !== -1))  return 'Bristol';
-  const s = (src || '').toString().toLowerCase();
-  for (const dom in HUB_BY_DOMAIN) { if (s.indexOf(dom) !== -1) return HUB_BY_DOMAIN[dom]; }
-  return 'Bristol';
+function approvedCols_(header) {
+  const col = function (name) {
+    return header.findIndex(function (x) { return x.toString().trim().toLowerCase() === name; });
+  };
+  return {
+    name: col('event name'), venue: col('venue'), town: col('town'), cat: col('category'),
+    date: col('start date'), st: col('start time'), et: col('end time'), rec: col('recurring?'),
+    rule: col('recurrence rule'), desc: col('description'), src: col('source link'),
+    verified: col('last verified'), cost: col('cost'), loc: col('location'),
+  };
 }
 
-function backfillLocations() {
-  const ss      = SpreadsheetApp.getActiveSpreadsheet();
-  const sheet   = getOrCreateApprovedSheet(ss); // reconciles header → ensures Location column
-  const data    = sheet.getDataRange().getValues();
-  const headers = data[0];
-  const townCol = headers.findIndex(h => h.toString().trim().toLowerCase() === 'town');
-  const srcCol  = headers.findIndex(h => h.toString().trim().toLowerCase() === 'source link');
-  const locCol  = headers.findIndex(h => h.toString().trim().toLowerCase() === 'location');
-  if (locCol === -1) { Logger.log('No Location column found — re-paste the latest script.'); return; }
+function topEntry_(counts) {
+  let best = null;
+  for (const k in counts) if (!best || counts[k] > best[1]) best = [k, counts[k]];
+  return best;
+}
+function sumCounts_(counts) { let n = 0; for (const k in counts) n += counts[k]; return n; }
 
-  const counts = {};
-  for (let i = 1; i < data.length; i++) {
-    const hub = hubForRow(data[i][townCol], data[i][srcCol]);
-    sheet.getRange(i + 1, locCol + 1).setValue(hub);
-    counts[hub] = (counts[hub] || 0) + 1;
+// Give every row an area. One venue's calendar belongs to one area, so the
+// decision is made per SOURCE: if any of its rows were filed under an area on
+// purpose, the untagged ones follow; otherwise its towns vote (80%+ wins);
+// otherwise each row goes by its own town. A town from a different area than
+// the row ends up in is a mislabel and is replaced by the town that source
+// normally uses. Changes `rows` in place.
+function resolveAreas_(rows, ci) {
+  const bySource = {};
+  rows.forEach(function (r) {
+    const src = (r[ci.src] || '').toString().trim();
+    if (!src) return;
+    const t = bySource[src] || (bySource[src] = { tags: {}, towns: {}, townNames: {} });
+    const tag = hubByName_(r[ci.loc]);
+    if (tag) t.tags[tag] = (t.tags[tag] || 0) + 1;
+    const town = (r[ci.town] || '').toString().trim();
+    const th = hubFromTown_(town);
+    if (th) {
+      t.towns[th] = (t.towns[th] || 0) + 1;
+      const names = t.townNames[th] || (t.townNames[th] = {});
+      names[town] = (names[town] || 0) + 1;
+    }
+  });
+
+  let tagged = 0, townFixed = 0;
+  rows.forEach(function (r) {
+    const src = (r[ci.src] || '').toString().trim();
+    const t = bySource[src];
+    let area = hubByName_(r[ci.loc]) || (r[ci.loc] || '').toString().trim();
+    if (!area) {
+      if (t) {
+        const tag = topEntry_(t.tags), town = topEntry_(t.towns);
+        if (tag) area = tag[0];
+        else if (town && town[1] / sumCounts_(t.towns) >= 0.8) area = town[0];
+      }
+      if (!area) area = hubForRow(r[ci.town], src);
+      r[ci.loc] = area;
+      tagged++;
+    }
+    const own = hubFromTown_(r[ci.town]);
+    if (own && hubByName_(area) && own !== area) {
+      const usual = t ? topEntry_(t.townNames[area] || {}) : null;
+      r[ci.town] = usual ? usual[0] : '';
+      townFixed++;
+    }
+  });
+  return { tagged: tagged, townFixed: townFixed };
+}
+
+// What the OLD script did to find a weekday: any word merely containing a day
+// abbreviation counted ("Monthly" → Monday, "Sunset" → Sunday). Used only to
+// recognise rows that old bug created.
+function oldLooseWeekday_(value) {
+  if (!value) return null;
+  const k = String(value).toLowerCase().trim();
+  if (k in WEEKDAY_MAP) return WEEKDAY_MAP[k];
+  for (const key in WEEKDAY_MAP) if (k.indexOf(key) !== -1) return WEEKDAY_MAP[key];
+  return null;
+}
+
+// The clean-up itself, as plain data in → data out (no spreadsheet calls):
+//  1. tag every row with its area (and fix towns from the wrong area)
+//  2. drop members-only junk, events that are over, and weekly rows nobody
+//     has confirmed in months
+//  3. with opts.collapse: turn the old one-row-per-week copies of a weekly
+//     event into ONE undated row
+//  4. merge duplicates
+// rows: display strings, without the header row.
+function tidyRows_(header, rows, today, opts) {
+  opts = opts || {};
+  const ci = approvedCols_(header);
+  const stats = { before: rows.length, blank: 0, junk: 0, over: 0, stale: 0, foldedIntoWeekly: 0, duplicates: 0, tagged: 0, townFixed: 0, after: 0 };
+  const cell = function (r, i) { return (r[i] || '').toString().trim(); };
+  const isRec = function (r) { return /^(yes|true|y)$/i.test(cell(r, ci.rec)); };
+  const isHH  = function (r) { return cell(r, ci.cat).toLowerCase() === 'happy hour'; };
+
+  let live = rows.map(function (r) { return r.slice(); }).filter(function (r) {
+    if (cell(r, ci.name)) return true;
+    stats.blank++; return false;
+  });
+
+  // 1. Areas — before anything is dropped, so old rows still count as evidence
+  const a = resolveAreas_(live, ci);
+  stats.tagged = a.tagged; stats.townFixed = a.townFixed;
+
+  // Per-source summary (used to tag the submissions tab)
+  const sources = {};
+  live.forEach(function (r) {
+    const src = cell(r, ci.src);
+    if (!src) return;
+    const s = sources[src] || (sources[src] = { hubs: {}, towns: {} });
+    const hub = cell(r, ci.loc), town = cell(r, ci.town);
+    if (hub) s.hubs[hub] = (s.hubs[hub] || 0) + 1;
+    if (town && hubFromTown_(town) === hub) s.towns[town] = (s.towns[town] || 0) + 1;
+  });
+  for (const src in sources) {
+    const h = topEntry_(sources[src].hubs), t = topEntry_(sources[src].towns);
+    sources[src] = { hub: h ? h[0] : '', town: t ? t[0] : '' };
   }
-  Logger.log('Backfilled Location for ' + (data.length - 1) + ' rows: ' + JSON.stringify(counts));
+
+  // 2. Junk, tidy names / dates / times
+  live = live.filter(function (r) {
+    if (isJunkName_(r[ci.name])) { stats.junk++; return false; }
+    return true;
+  });
+  live.forEach(function (r) {
+    r[ci.name] = cleanName_(r[ci.name]);
+    r[ci.date] = isoDate_(r[ci.date]);
+    r[ci.st]   = normTime_(r[ci.st]) || cell(r, ci.st);
+    r[ci.et]   = normTime_(r[ci.et]) || cell(r, ci.et);
+    r[ci.verified] = isoDate_(r[ci.verified]) || cell(r, ci.verified);
+  });
+
+  const cutoff  = addDays_(today, -2);
+  const dated   = [];
+  const undated = [];
+  const groups  = {};
+
+  live.forEach(function (r) {
+    const date = r[ci.date];
+    if (!date) { undated.push(r); return; }
+
+    // 3. Old-style weekly copies → collect them for folding into one row
+    if (opts.collapse && isRec(r) && !isHH(r)) {
+      const rule = cell(r, ci.rule), name = cell(r, ci.name);
+      const wd   = weekdayOf_(date);
+      const base = [cell(r, ci.src), normVenue_(r[ci.venue]), norm_(name), r[ci.st]].join('|');
+      let key, kind;
+      if (parseDays_(rule).length > 0) { key = base + '|rule:' + parseDays_(rule).join(','); kind = 'rule'; }
+      else if (rule && oldLooseWeekday_(rule) === wd && !FULL_DAY_NAME_.test(name)) { key = base + '|loose'; kind = 'loose'; }
+      else { key = base + '|' + wd; kind = 'day'; }
+      const g = groups[key] || (groups[key] = { kind: kind, wd: wd, rows: [] });
+      g.rows.push(r);
+      return;
+    }
+
+    if (date < cutoff) { stats.over++; return; }
+    dated.push(r);
+  });
+
+  Object.keys(groups).forEach(function (key) {
+    const g = groups[key];
+    let maxDate = '', maxVerified = '', rep = g.rows[0];
+    g.rows.forEach(function (r) {
+      if (r[ci.date] > maxDate) maxDate = r[ci.date];
+      const v = cell(r, ci.verified);
+      if (v > maxVerified) maxVerified = v;
+      const better = v > cell(rep, ci.verified) ||
+        (v === cell(rep, ci.verified) && cell(r, ci.desc).length > cell(rep, ci.desc).length);
+      if (better) rep = r;
+    });
+    // A lone dated row that isn't clearly a weekly pattern stays a dated row
+    if (g.rows.length < 2 && g.kind !== 'rule') {
+      g.rows.forEach(function (r) { if (r[ci.date] < cutoff) stats.over++; else dated.push(r); });
+      return;
+    }
+    // No dates left in the future → the old copies ran out; it is over
+    if (maxDate < addDays_(today, -7)) { stats.over += g.rows.length; return; }
+
+    const row  = rep.slice();
+    const rule = cell(rep, ci.rule);
+    row[ci.date] = '';
+    row[ci.rec]  = 'Yes';
+    row[ci.rule] = g.kind === 'day' ? 'Every ' + DAY_NAMES[g.wd] + (rule ? ' (' + rule + ')' : '') : rule;
+    row[ci.verified] = maxVerified;
+    undated.push(row);
+    stats.foldedIntoWeekly += g.rows.length - 1;
+  });
+
+  // Undated rows: drop the stale and the finished, then merge duplicates
+  const keptUndated = [];
+  undated.forEach(function (r) {
+    const verified = isoDate_(r[ci.verified]);
+    if (!isHH(r)) {
+      if (verified && daysBetween_(verified, today) > RECURRING_KEEP_DAYS) { stats.stale++; return; }
+      const w = ruleWindow_(cell(r, ci.rule), verified || today);
+      if (w && w.end && w.end < addDays_(today, -14)) { stats.over++; return; }
+    }
+    const mine = { name: r[ci.name], startTime: r[ci.st], category: r[ci.cat] };
+    const sig  = parseDays_(cell(r, ci.rule)).join(',');
+    for (let i = 0; i < keptUndated.length; i++) {
+      const k = keptUndated[i];
+      if (isHH(k) !== isHH(r)) continue;
+      if (cell(k, ci.loc) !== cell(r, ci.loc)) continue;
+      if (!venuesMatch_(k[ci.venue], r[ci.venue])) continue;
+      if (parseDays_(cell(k, ci.rule)).join(',') !== sig) continue;
+      const exact = norm_(k[ci.name]) === norm_(r[ci.name]);
+      const fuzzy = timesCompatible_(k[ci.st], r[ci.st]) &&
+        namesMatch_({ name: k[ci.name], startTime: k[ci.st], category: k[ci.cat] }, mine);
+      if (!exact && !fuzzy) continue;
+      // keep the more recently confirmed wording; fill its gaps from the other
+      const newer = cell(r, ci.verified) > cell(k, ci.verified);
+      const keep = newer ? r.slice() : k, other = newer ? k : r;
+      [ci.st, ci.et, ci.desc, ci.cost, ci.rule].forEach(function (c) {
+        if (c !== -1 && !cell(keep, c) && cell(other, c)) keep[c] = other[c];
+      });
+      keptUndated[i] = keep;
+      stats.duplicates++;
+      return;
+    }
+    keptUndated.push(r);
+  });
+
+  // Dated rows: exact duplicates only (the website merges the fuzzy ones)
+  const seen = {};
+  const keptDated = dated.filter(function (r) {
+    const k = eventKey(r[ci.venue], r[ci.name], r[ci.date]) + '|' + cell(r, ci.loc);
+    if (seen[k]) { stats.duplicates++; return false; }
+    seen[k] = true; return true;
+  });
+
+  keptDated.sort(function (x, y) {
+    return (x[ci.date] + (x[ci.st] || '99:99') + x[ci.name]).localeCompare(y[ci.date] + (y[ci.st] || '99:99') + y[ci.name]);
+  });
+  keptUndated.sort(function (x, y) {
+    return (cell(x, ci.loc) + '|' + norm_(x[ci.venue]) + '|' + norm_(x[ci.name]))
+      .localeCompare(cell(y, ci.loc) + '|' + norm_(y[ci.venue]) + '|' + norm_(y[ci.name]));
+  });
+
+  const out = keptDated.concat(keptUndated);
+  stats.after = out.length;
+  return { rows: out, stats: stats, sources: sources };
+}
+
+// Replace the tab's data rows with `rows` in one go (header row untouched).
+// Cells are stored as plain text so dates and times stay exactly as written.
+function rewriteApproved_(sheet, rows) {
+  const lastRow = sheet.getLastRow();
+  const width   = Math.max(sheet.getLastColumn(), APPROVED_HEADERS.length);
+  if (rows.length === 0 && lastRow > 21) {
+    throw new Error('Refusing to empty the Approved Events tab (' + (lastRow - 1) + ' rows) — nothing was changed.');
+  }
+  const out = rows.map(function (r) {
+    const row = r.slice(0, width);
+    while (row.length < width) row.push('');
+    return row;
+  });
+  if (out.length) {
+    const rng = sheet.getRange(2, 1, out.length, width);
+    rng.setNumberFormat('@');
+    rng.setValues(out);
+  }
+  const extra = lastRow - 1 - out.length;
+  if (extra > 0) {
+    sheet.getRange(out.length + 2, 1, extra, width).clearContent();
+    try { sheet.deleteRows(out.length + 2, extra); } catch (err) { /* blank rows are harmless */ }
+  }
+  SpreadsheetApp.flush();
+}
+
+// Fill in the Location / Town columns on the submissions tab from what each
+// source's events turned out to be, so future scans are filed correctly.
+function tagSources_(ss, sources) {
+  const rawSheet = getRawSheet(ss);
+  ensureRawColumn(rawSheet, 'Location');
+  ensureRawColumn(rawSheet, 'Town');
+  const data   = rawSheet.getDataRange().getValues();
+  const urlCol = findCol(data[0], 'url', 'link');
+  const locCol = findCol(data[0], 'location', 'hub', 'area');
+  const townCol = findCol(data[0], 'town');
+  if (urlCol === -1 || locCol === -1 || data.length < 2) return 0;
+  const locs  = [], towns = [];
+  let n = 0;
+  for (let r = 1; r < data.length; r++) {
+    const url = (data[r][urlCol] || '').toString().trim();
+    let loc   = (data[r][locCol] || '').toString().trim();
+    let town  = townCol !== -1 ? (data[r][townCol] || '').toString().trim() : '';
+    const s = sources[url];
+    if (s) {
+      if (!loc && s.hub) { loc = s.hub; n++; }
+      if (!town && s.town && hubFromTown_(s.town) === loc) town = s.town;
+    }
+    locs.push([loc]); towns.push([town]);
+  }
+  rawSheet.getRange(2, locCol + 1, locs.length, 1).setValues(locs);
+  if (townCol !== -1) rawSheet.getRange(2, townCol + 1, towns.length, 1).setValues(towns);
+  return n;
+}
+
+const BACKUP_SUFFIX = ' (Approved Events backup)';
+
+// ── RUN THIS ONCE after pasting this version: tidyUpEvents ──────────────────
+// Makes a backup copy of the Approved Events tab, then: files every event
+// under its area, removes finished events and members-only junk, folds the
+// old one-row-per-week copies of each weekly event into a single row, merges
+// duplicates, and restarts the re-scan so everything is freshly confirmed.
+// Safe to run again. To put things back exactly as they were: undoTidyUp
+function tidyUpEvents() {
+  const ss   = SpreadsheetApp.getActiveSpreadsheet();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(60 * 1000);
+  let result;
+  try {
+    const sheet = getOrCreateApprovedSheet(ss);
+    const stamp = Utilities.formatDate(new Date(), EASTERN, 'yyyy-MM-dd HH.mm.ss');
+    sheet.copyTo(ss).setName(stamp + BACKUP_SUFFIX);
+
+    const data = sheet.getDataRange().getDisplayValues();
+    result = tidyRows_(data[0], data.slice(1), todayIso_(), { collapse: true });
+    rewriteApproved_(sheet, result.rows);
+    const tagged = tagSources_(ss, result.sources);
+
+    const s = result.stats;
+    Logger.log('Tidy-up done. ' + s.before + ' rows → ' + s.after + ' rows.');
+    Logger.log('  finished events removed: ' + s.over + ' · weekly copies folded into one row: ' + s.foldedIntoWeekly +
+      ' · duplicates merged: ' + s.duplicates + ' · junk removed: ' + s.junk + ' · stale weekly rows removed: ' + s.stale);
+    Logger.log('  rows given an area: ' + s.tagged + ' · towns corrected: ' + s.townFixed + ' · sources tagged: ' + tagged);
+    const perArea = {};
+    const ci = approvedCols_(data[0]);
+    result.rows.forEach(function (r) { perArea[r[ci.loc]] = (perArea[r[ci.loc]] || 0) + 1; });
+    Logger.log('  rows per area now: ' + JSON.stringify(perArea));
+    Logger.log('  Backup tab: "' + stamp + BACKUP_SUFFIX + '" (delete it once you are happy).');
+  } finally {
+    lock.releaseLock();
+  }
+  // The old rule put a web page to sleep whenever a re-scan found nothing NEW,
+  // even though its events were still there. Wake those up (photos / notes stay off).
+  const woke = wakeDormantSources_(ss);
+  Logger.log('Sleeping web sources woken for re-scan: ' + woke);
+
+  // Work through the waiting re-scans so every weekly event gets re-confirmed
+  resetQueueChain_();
+  scheduleContinue_(15 * 1000);
+  Logger.log('Re-scan of waiting sources starts in a few seconds and runs in the background (up to about an hour).');
+}
+
+function wakeDormantSources_(ss) {
+  const rawSheet     = getRawSheet(ss);
+  ensureRawColumn(rawSheet, 'Rescan');
+  const processedCol = getOrAddProcessedCol(rawSheet);
+  const data         = rawSheet.getDataRange().getValues();
+  const urlCol       = findCol(data[0], 'url', 'link');
+  const rescanCol    = findCol(data[0], 'rescan');
+  if (urlCol === -1 || rescanCol === -1) return 0;
+  let n = 0;
+  for (let row = 1; row < data.length; row++) {
+    const url    = (data[row][urlCol] || '').toString().trim();
+    const rescan = (data[row][rescanCol] || '').toString().trim().toLowerCase();
+    const status = (data[row][processedCol - 1] || '').toString().trim();
+    if (!/^https?:\/\//i.test(url) || rescan !== 'no' || !status.startsWith('done')) continue;
+    rawSheet.getRange(row + 1, rescanCol + 1).setValue('yes');
+    rawSheet.getRange(row + 1, processedCol).setValue('recheck');
+    n++;
+  }
+  return n;
+}
+
+// Puts the Approved Events tab back from the most recent backup tab.
+function undoTidyUp() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const backups = ss.getSheets()
+    .filter(function (s) { return s.getName().slice(-BACKUP_SUFFIX.length) === BACKUP_SUFFIX; })
+    .sort(function (a, b) { return b.getName().localeCompare(a.getName()); });
+  if (!backups.length) { Logger.log('No backup tab found.'); return; }
+  const lock = LockService.getScriptLock();
+  lock.waitLock(60 * 1000);
+  try {
+    const data = backups[0].getDataRange().getDisplayValues();
+    rewriteApproved_(getOrCreateApprovedSheet(ss), data.slice(1));
+    Logger.log('Restored ' + (data.length - 1) + ' rows from "' + backups[0].getName() + '".');
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+// Tag every Approved Events row with its area (and fix towns filed under the
+// wrong area) without changing anything else. tidyUpEvents already does this;
+// run this on its own only if you add towns to the HUBS list above.
+function backfillLocations() {
+  const ss   = SpreadsheetApp.getActiveSpreadsheet();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(60 * 1000);
+  try {
+    const sheet = getOrCreateApprovedSheet(ss);
+    const data  = sheet.getDataRange().getDisplayValues();
+    if (data.length < 2) return;
+    const ci   = approvedCols_(data[0]);
+    const rows = data.slice(1);
+    const res  = resolveAreas_(rows, ci);
+    sheet.getRange(2, ci.loc + 1, rows.length, 1).setValues(rows.map(function (r) { return [r[ci.loc]]; }));
+    sheet.getRange(2, ci.town + 1, rows.length, 1).setValues(rows.map(function (r) { return [r[ci.town]]; }));
+    Logger.log('Areas filled in for ' + res.tagged + ' rows; ' + res.townFixed + ' towns corrected.');
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 // ── Re-scan policy helpers ──────────────────────────────────────────────────
