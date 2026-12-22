@@ -1,4 +1,3 @@
-export const TOWNS = ['All', 'Bristol', 'Warren', 'Providence', 'Newport', 'Other'] as const;
 export const CATEGORIES = [
   'All',
   'Trivia',
@@ -12,7 +11,6 @@ export const CATEGORIES = [
   'Other',
 ] as const;
 
-export type Town = (typeof TOWNS)[number];
 export type CategoryFilter = (typeof CATEGORIES)[number];
 
 export interface Event {
@@ -39,13 +37,6 @@ export interface Event {
   location: string | null; // hub the event belongs to (e.g. "Bristol", "Sagamore Beach")
 }
 
-export interface GroupedEvents {
-  tonight: Event[];
-  thisWeek: Event[];
-  upcoming: Event[];
-  recurring: Event[];
-}
-
 export interface RawSubmission {
   timestamp: string;
   link: string;
@@ -56,6 +47,7 @@ export interface EventsData {
   events: Event[];
   rawSubmissions: RawSubmission[];
   hasApprovedTab: boolean;
+  today: string; // YYYY-MM-DD in US Eastern time, as of when the data was built
   error: string | null;
 }
 

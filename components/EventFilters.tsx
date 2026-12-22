@@ -1,12 +1,21 @@
 'use client';
 
+import Link from 'next/link';
 import { CATEGORIES, Filters, CategoryFilter } from '@/types/event';
 
 interface Props {
   filters: Filters;
   onChange: (f: Filters) => void;
   totalResults: number;
-  towns: string[]; // dynamic list derived from the current hub's events
+  towns: string[]; // this area's towns, busiest first
+}
+
+export const NO_FILTERS: Filters = { town: 'All', category: 'All', search: '', freeOnly: false };
+
+function chipStyle(active: boolean): React.CSSProperties {
+  return active
+    ? { backgroundColor: '#1C3D55', color: 'white', borderColor: '#1C3D55' }
+    : { backgroundColor: 'white', color: '#1C3D55', borderColor: '#d6d3d1' };
 }
 
 export default function EventFilters({ filters, onChange, totalResults, towns }: Props) {
@@ -14,37 +23,56 @@ export default function EventFilters({ filters, onChange, totalResults, towns }:
     filters.town !== 'All' || filters.category !== 'All' || filters.search !== '' || filters.freeOnly;
 
   return (
-    <div className="bg-white border border-stone-200 rounded-xl p-3.5 flex flex-col gap-3">
-      {/* Search */}
-      <input
-        type="search"
-        placeholder="Search events, venues..."
-        value={filters.search}
-        onChange={e => onChange({ ...filters, search: e.target.value })}
-        className="w-full text-sm border border-stone-200 rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-teal-400 focus:border-transparent placeholder:text-stone-400"
-      />
-
-      {/* Town + Category */}
-      <div className="flex gap-2 flex-wrap">
-        {towns.length > 1 && (
-          <select
-            value={filters.town}
-            onChange={e => onChange({ ...filters, town: e.target.value })}
-            className="text-sm border border-stone-200 rounded-lg px-2.5 py-1.5 bg-white focus:outline-none focus:ring-2 focus:ring-teal-400 text-stone-700"
+    <div className="flex flex-col gap-2.5">
+      {/* Towns — one tap each. Scrolls sideways when there are many. */}
+      {towns.length > 1 && (
+        <div
+          className="-mx-4 px-4 flex gap-2 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+          aria-label="Filter by town"
+        >
+          {['All', ...towns].map(t => {
+            const active = filters.town === t;
+            return (
+              <button
+                key={t}
+                type="button"
+                aria-pressed={active}
+                onClick={() => onChange({ ...filters, town: t })}
+                className="shrink-0 text-sm font-medium rounded-full px-3.5 py-1.5 border transition-colors"
+                style={chipStyle(active)}
+              >
+                {t === 'All' ? 'All towns' : t}
+              </button>
+            );
+          })}
+          <Link
+            href="/locations"
+            className="shrink-0 text-sm font-medium rounded-full px-3.5 py-1.5 border border-dashed transition-colors hover:bg-white"
+            style={{ color: '#5B9BAE', borderColor: '#A8C8D4' }}
           >
-            {towns.map(t => (
-              <option key={t} value={t}>{t === 'All' ? 'All Towns' : t}</option>
-            ))}
-          </select>
-        )}
+            Other areas →
+          </Link>
+        </div>
+      )}
+
+      {/* Search + kind + free */}
+      <div className="flex gap-2 flex-wrap">
+        <input
+          type="search"
+          placeholder="Search events, venues…"
+          value={filters.search}
+          onChange={e => onChange({ ...filters, search: e.target.value })}
+          className="flex-1 min-w-[150px] text-sm bg-white border border-stone-300 rounded-lg px-3 py-2 focus:outline-none focus:ring-2 focus:ring-teal-400 focus:border-transparent placeholder:text-stone-400"
+        />
 
         <select
           value={filters.category}
           onChange={e => onChange({ ...filters, category: e.target.value as CategoryFilter })}
-          className="text-sm border border-stone-200 rounded-lg px-2.5 py-1.5 bg-white focus:outline-none focus:ring-2 focus:ring-teal-400 text-stone-700"
+          aria-label="Filter by kind of event"
+          className="text-sm border border-stone-300 rounded-lg px-2.5 py-2 bg-white focus:outline-none focus:ring-2 focus:ring-teal-400 text-stone-700"
         >
           {CATEGORIES.map(c => (
-            <option key={c} value={c}>{c === 'All' ? 'All Categories' : c}</option>
+            <option key={c} value={c}>{c === 'All' ? 'All kinds' : c}</option>
           ))}
         </select>
 
@@ -54,29 +82,19 @@ export default function EventFilters({ filters, onChange, totalResults, towns }:
           onClick={() => onChange({ ...filters, freeOnly: !filters.freeOnly })}
           aria-pressed={filters.freeOnly}
           title="Show only free events (Tara Mode)"
-          className="text-sm rounded-lg px-2.5 py-1.5 font-medium border transition-colors"
-          style={filters.freeOnly
-            ? { backgroundColor: '#1C3D55', color: 'white', borderColor: '#1C3D55' }
-            : { backgroundColor: 'white', color: '#1C3D55', borderColor: '#d6d3d1' }}
+          className="text-sm rounded-lg px-2.5 py-2 font-medium border transition-colors"
+          style={chipStyle(filters.freeOnly)}
         >
-          🆓 Filter by free <span className="text-[10px] font-normal opacity-70">(Tara Mode)</span>
+          🆓 Free <span className="text-[10px] font-normal opacity-70">(Tara Mode)</span>
         </button>
-
-        {hasActiveFilters && (
-          <button
-            onClick={() => onChange({ town: 'All', category: 'All', search: '', freeOnly: false })}
-            className="text-sm text-teal-600 hover:text-teal-800 font-medium transition-colors ml-auto"
-          >
-            Clear filters
-          </button>
-        )}
       </div>
 
       {hasActiveFilters && (
-        <p className="text-xs text-stone-400">
-          {totalResults === 0
-            ? 'No events match these filters.'
-            : `Showing ${totalResults} event${totalResults === 1 ? '' : 's'}`}
+        <p className="text-xs text-stone-500 px-0.5">
+          {totalResults === 0 ? 'No events match.' : `${totalResults} event${totalResults === 1 ? '' : 's'} match.`}{' '}
+          <button onClick={() => onChange(NO_FILTERS)} className="font-semibold text-teal-600 hover:text-teal-800">
+            Clear filters
+          </button>
         </p>
       )}
     </div>

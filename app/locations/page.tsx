@@ -1,7 +1,8 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import Header from '@/components/Header';
-import { fetchEvents } from '@/lib/events';
+import { fetchEvents, splitForDisplay } from '@/lib/events';
+import { addDaysISO } from '@/lib/schedule';
 import { LOCATIONS, eventInLocation, locationPath } from '@/lib/locations';
 
 const REQUEST_EMAIL = 'hansongrant1@gmail.com';
@@ -24,11 +25,17 @@ export const metadata: Metadata = {
 };
 
 export default async function LocationsPage() {
-  const { events } = await fetchEvents();
+  const { events, today } = await fetchEvents();
+  const weekEnd = addDaysISO(today, 7);
 
-  // Upcoming-event count per hub, using the same matching rule the hub pages use
-  const counts = new Map<string, number>(
-    LOCATIONS.map(l => [l.slug, events.filter(e => eventInLocation(e.location, l)).length])
+  // What each area really has on its page: events in the next 7 days, and
+  // (as a fallback) anything dated after that.
+  const counts = new Map<string, { week: number; later: number }>(
+    LOCATIONS.map(l => {
+      const { dated } = splitForDisplay(events.filter(e => eventInLocation(e, l)));
+      const week = dated.filter(e => (e.startDate as string) <= weekEnd).length;
+      return [l.slug, { week, later: dated.length - week }];
+    })
   );
 
   return (
@@ -50,7 +57,8 @@ export default async function LocationsPage() {
 
         <div className="grid gap-3 sm:grid-cols-2">
           {LOCATIONS.map(l => {
-            const count = counts.get(l.slug) ?? 0;
+            const { week, later } = counts.get(l.slug) ?? { week: 0, later: 0 };
+            const count = week + later;
             return (
               <Link
                 key={l.slug}
@@ -81,8 +89,10 @@ export default async function LocationsPage() {
                 <p className="mt-3 text-sm text-stone-500 leading-relaxed line-clamp-2">{l.blurb}</p>
 
                 <p className="mt-3 text-sm font-semibold" style={{ color: count > 0 ? '#1C3D55' : '#a8a29e' }}>
-                  {count > 0
-                    ? `${count} upcoming event${count === 1 ? '' : 's'}`
+                  {week > 0
+                    ? `${week} event${week === 1 ? '' : 's'} this week`
+                    : later > 0
+                    ? `${later} upcoming event${later === 1 ? '' : 's'}`
                     : 'Nothing listed yet — add the first'}
                 </p>
               </Link>

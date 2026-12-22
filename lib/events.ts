@@ -1,6 +1,9 @@
 import Papa from 'papaparse';
-import { Event, EventsData, GroupedEvents, RawSubmission } from '@/types/event';
-import { LOCATIONS, eventInLocation } from '@/lib/locations';
+import { Event, EventsData, RawSubmission } from '@/types/event';
+import { cleanTown, hubForEvent, hubFromTown } from '@/lib/locations';
+import { isHappyHour } from '@/lib/happyHour';
+import { mergeDuplicates } from '@/lib/dedupe';
+import { expandRecurring, inSeason, todayISO } from '@/lib/schedule';
 
 function normalizeKey(key: string): string {
   return key.toLowerCase().trim().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, '');
@@ -45,17 +48,6 @@ function parseTags(tagsStr: string | undefined): string[] {
   return tagsStr.split(',').map(t => t.trim()).filter(Boolean);
 }
 
-function getTodayISO(): string {
-  const d = new Date();
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
-function getDatePlusDaysISO(days: number): string {
-  const d = new Date();
-  d.setDate(d.getDate() + days);
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-}
-
 async function fetchCsv(url: string): Promise<string | null> {
   try {
     // 60s keeps the "new events show up in 2–5 minutes" promise on the submit
@@ -89,11 +81,11 @@ function parseApprovedRows(rows: Record<string, string>[]): Event[] {
       return {
         id: `event-${idx}`,
         name,
-        venue: get('venue', 'location', 'place'),
-        town: get('town', 'city', 'location_town'),
+        venue: get('venue', 'place'),
+        town: cleanTown(get('town', 'city', 'location_town')),
         category: get('category', 'type', 'event_type') || 'Other',
         startDate: parseDate(get('start_date', 'date', 'event_date', 'start')),
-        startTime: get('start_time', 'time', 'event_time', 'starts') || null,
+        startTime: padTime(get('start_time', 'time', 'event_time', 'starts')) || null,
         endTime: get('end_time', 'ends', 'end') || null,
         isRecurring: parseBoolean(get('recurring_', 'recurring', 'is_recurring', 'repeats')) ?? false,
         recurrenceRule: get('recurrence_rule', 'recurrence', 'repeat_rule', 'schedule') || null,
@@ -125,31 +117,91 @@ function parseRawRows(rows: Record<string, string>[]): RawSubmission[] {
   });
 }
 
-// Normalize a string for dedup comparison: lowercase, strip punctuation, collapse spaces
-function normToken(s: string | null): string {
-  return (s ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+// Listings that are scraping leftovers rather than real public events:
+// WordPress marks password-protected / private posts with these prefixes.
+function isJunk(e: Event): boolean {
+  return /^\s*(protected|private)\s*:/i.test(e.name);
 }
 
-// Resolve an event's effective hub slug. Blank/untagged events fall to the
-// default hub — the SAME rule used for display — so a "Bristol"-tagged row and
-// a blank-tagged row of the same event collapse together instead of both showing.
-function effectiveHubSlug(loc: string | null): string {
-  const hub = LOCATIONS.find(l => eventInLocation(loc, l));
-  return hub ? hub.slug : '_none';
+/**
+ * Turn raw sheet rows into what the site shows:
+ *  - past dates dropped (including old copies of weekly events)
+ *  - weekly events stored once are turned into their upcoming dates
+ *  - duplicate listings merged
+ */
+export function buildEvents(parsed: Event[], today: string): Event[] {
+  const clean = tagAreas(parsed.filter(e => !isJunk(e)));
+
+  // Dated rows: upcoming only. A repeating event's old dated copies are also
+  // dropped once its season is over ("Every Wednesday, Oct 14 – Nov 18").
+  const dated = clean.filter(
+    e => e.startDate && e.startDate >= today && (!e.isRecurring || inSeason(e, e.startDate, today)),
+  );
+  const undated = clean.filter(e => !e.startDate);
+  const happyHours = undated.filter(isHappyHour);
+  const { occurrences, unplaced } = expandRecurring(undated.filter(e => !isHappyHour(e)), today);
+
+  return mergeDuplicates([...dated, ...occurrences, ...unplaced, ...happyHours]);
 }
 
-// Collapse near-duplicate events (same hub + date + name + venue, ignoring
-// time-format / punctuation / location-tag differences). Keeps the first.
-function dedupeEvents(events: Event[]): Event[] {
-  const seen = new Set<string>();
-  const out: Event[] = [];
+/**
+ * Give every event an area. One venue's calendar belongs to one area, so the
+ * decision is made per SOURCE, not per row:
+ *  1. If any of a source's rows were filed under an area on purpose (a
+ *     Location tag), every row from that source goes there.
+ *  2. Otherwise the towns vote, and a clear majority (80%+) wins.
+ *  3. Otherwise each row goes by its own town.
+ * Step 1 matters because extraction sometimes stamps a venue with the wrong
+ * default town — a Hyannis club labeled "Bristol" must not land on Bristol.
+ * When a row's town disagrees with the area it ends up in, the town shown is
+ * corrected to the one that source's other rows use.
+ */
+function tagAreas(events: Event[]): Event[] {
+  interface Tally { tags: Map<string, number>; towns: Map<string, number>; townNames: Map<string, Map<string, number>> }
+  const bySource = new Map<string, Tally>();
+  const bump = (m: Map<string, number>, k: string) => m.set(k, (m.get(k) ?? 0) + 1);
+
   for (const e of events) {
-    const key = [effectiveHubSlug(e.location), e.startDate ?? '', normToken(e.name), normToken(e.venue)].join('|');
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(e);
+    if (!e.sourceLink) continue;
+    let t = bySource.get(e.sourceLink);
+    if (!t) {
+      t = { tags: new Map(), towns: new Map(), townNames: new Map() };
+      bySource.set(e.sourceLink, t);
+    }
+    if (e.location) bump(t.tags, hubForEvent(e).name);
+    const townHub = hubFromTown(e.town);
+    if (townHub) {
+      bump(t.towns, townHub.name);
+      if (!t.townNames.has(townHub.name)) t.townNames.set(townHub.name, new Map());
+      bump(t.townNames.get(townHub.name)!, e.town);
+    }
   }
-  return out;
+
+  const top = (m: Map<string, number>): [string, number] | null =>
+    m.size === 0 ? null : Array.from(m.entries()).sort((a, b) => b[1] - a[1])[0];
+  const total = (m: Map<string, number>) => Array.from(m.values()).reduce((a, b) => a + b, 0);
+
+  // A town from a different area than the one the event is filed under is a
+  // mislabel → show the town this source normally uses in that area instead.
+  const fixTown = (e: Event, area: string, t: Tally | undefined): Event => {
+    const own = hubFromTown(e.town);
+    if (!own || own.name === area) return { ...e, location: area };
+    const usual = t ? top(t.townNames.get(area) ?? new Map()) : null;
+    return { ...e, location: area, town: usual ? usual[0] : '' };
+  };
+
+  return events.map(e => {
+    const t = e.sourceLink ? bySource.get(e.sourceLink) : undefined;
+    if (e.location) return fixTown(e, hubForEvent(e).name, t);
+    let area: string | null = null;
+    if (t) {
+      const tag = top(t.tags);
+      const town = top(t.towns);
+      if (tag) area = tag[0];
+      else if (town && town[1] / total(t.towns) >= 0.8) area = town[0];
+    }
+    return fixTown(e, area ?? hubForEvent(e).name, t);
+  });
 }
 
 export async function fetchEvents(): Promise<EventsData> {
@@ -161,6 +213,7 @@ export async function fetchEvents(): Promise<EventsData> {
       events: [],
       rawSubmissions: [],
       hasApprovedTab: false,
+      today: todayISO(),
       error: 'GOOGLE_SHEET_CSV_URL is not set. Add it to your environment variables.',
     };
   }
@@ -171,6 +224,7 @@ export async function fetchEvents(): Promise<EventsData> {
       events: [],
       rawSubmissions: [],
       hasApprovedTab: false,
+      today: todayISO(),
       error: 'Could not load events from Google Sheets. Please check back soon.',
     };
   }
@@ -188,7 +242,7 @@ export async function fetchEvents(): Promise<EventsData> {
   const rows = result.data.filter(row => Object.values(row).some(v => v?.trim()));
 
   if (rows.length === 0) {
-    return { events: [], rawSubmissions: [], hasApprovedTab: false, error: null };
+    return { events: [], rawSubmissions: [], hasApprovedTab: false, today: todayISO(), error: null };
   }
 
   const keys = Object.keys(rows[0]).map(normalizeKey);
@@ -198,13 +252,8 @@ export async function fetchEvents(): Promise<EventsData> {
   const isApprovedSheet = hasName || (hasVenue && hasDate);
 
   if (isApprovedSheet) {
-    const today = getTodayISO();
-    const events = dedupeEvents(
-      parseApprovedRows(rows).filter(e => {
-        if (e.isRecurring || !e.startDate) return true;
-        return e.startDate >= today;
-      })
-    );
+    const today = todayISO();
+    const events = buildEvents(parseApprovedRows(rows), today);
 
     let rawSubmissions: RawSubmission[] = [];
     if (rawUrl) {
@@ -218,72 +267,63 @@ export async function fetchEvents(): Promise<EventsData> {
       }
     }
 
-    return { events, rawSubmissions, hasApprovedTab: true, error: null };
+    return { events, rawSubmissions, hasApprovedTab: true, today, error: null };
   }
 
   // Looks like raw form submissions
   const rawSubmissions = parseRawRows(rows);
-  return { events: [], rawSubmissions, hasApprovedTab: false, error: null };
+  return { events: [], rawSubmissions, hasApprovedTab: false, today: todayISO(), error: null };
 }
 
-export function groupEvents(events: Event[]): GroupedEvents {
-  const today = getTodayISO();
-  const weekFromNow = getDatePlusDaysISO(7);
+/** Sort key: by date, then start time (events with no time go last), then name. */
+/** "9:00" → "09:00" so times sort (and compare) correctly as text. */
+function padTime(t: string): string {
+  const m = (t ?? '').trim().match(/^(\d{1,2}):(\d{2})/);
+  return m ? `${m[1].padStart(2, '0')}:${m[2]}` : (t ?? '').trim();
+}
 
-  const tonight: Event[] = [];
-  const thisWeek: Event[] = [];
-  const upcoming: Event[] = [];
-  const recurring: Event[] = [];
+function byWhen(a: Event, b: Event): number {
+  const d = (a.startDate ?? '').localeCompare(b.startDate ?? '');
+  if (d !== 0) return d;
+  const ta = a.startTime || '99:99';
+  const tb = b.startTime || '99:99';
+  if (ta !== tb) return ta.localeCompare(tb);
+  return a.name.localeCompare(b.name);
+}
 
-  events.forEach(event => {
-    // Only truly undated events go to the recurring bucket.
-    // Recurring events with a specific date go into the normal timeline
-    // so they can appear as tags under their day.
-    if (!event.startDate) {
-      recurring.push(event);
-      return;
+/**
+ * Split one area's events into the three things a page shows:
+ *  - dated:      everything with a date, soonest first
+ *  - ongoing:    repeating events that can't be pinned to specific days
+ *  - happyHours: one entry per venue, shown on their own tab
+ */
+export function splitForDisplay(events: Event[]): { dated: Event[]; ongoing: Event[]; happyHours: Event[] } {
+  const happyHours: Event[] = [];
+  const seen = new Set<string>();
+  const norm = (v: string | null) => (v ?? '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+
+  const rest: Event[] = [];
+  // Undated rows first — they carry the canonical happy hour schedule
+  const ordered = [...events.filter(e => !e.startDate), ...events.filter(e => e.startDate)];
+  for (const e of ordered) {
+    if (!isHappyHour(e)) {
+      rest.push(e);
+      continue;
     }
-    if (event.startDate === today) {
-      tonight.push(event);
-    } else if (event.startDate > today && event.startDate <= weekFromNow) {
-      thisWeek.push(event);
-    } else if (event.startDate > today) {
-      upcoming.push(event);
-    }
-  });
+    const key = `${norm(e.venue || e.name)}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    happyHours.push(e);
+  }
 
-  const byDateTime = (a: Event, b: Event): number => {
-    const d = (a.startDate ?? '').localeCompare(b.startDate ?? '');
-    if (d !== 0) return d;
-    return (a.startTime ?? '').localeCompare(b.startTime ?? '');
-  };
+  const dated = rest.filter(e => e.startDate).sort(byWhen);
+  // An "ongoing" entry is redundant when the same event already shows on real dates
+  const onDates = new Set(dated.map(e => `${norm(e.name)}|${norm(e.venue)}`));
+  const ongoing = rest
+    .filter(e => !e.startDate && !onDates.has(`${norm(e.name)}|${norm(e.venue)}`))
+    .sort((a, b) => a.name.localeCompare(b.name));
 
-  return {
-    tonight: tonight.sort(byDateTime),
-    thisWeek: thisWeek.sort(byDateTime),
-    upcoming: upcoming.sort(byDateTime),
-    recurring,
-  };
+  return { dated, ongoing, happyHours };
 }
 
-export function formatEventDate(iso: string): { month: string; day: string; weekday: string; full: string } {
-  const [y, m, d] = iso.split('-').map(Number);
-  const date = new Date(y, m - 1, d);
-  return {
-    month: date.toLocaleDateString('en-US', { month: 'short' }).toUpperCase(),
-    day: String(d),
-    weekday: date.toLocaleDateString('en-US', { weekday: 'short' }),
-    full: date.toLocaleDateString('en-US', { weekday: 'long', month: 'long', day: 'numeric' }),
-  };
-}
-
-export function formatTime(t: string | null): string {
-  if (!t) return '';
-  const match = t.match(/^(\d{1,2}):(\d{2})/);
-  if (!match) return t;
-  const h = parseInt(match[1]);
-  const min = match[2];
-  const ampm = h >= 12 ? 'PM' : 'AM';
-  const h12 = h % 12 || 12;
-  return min === '00' ? `${h12} ${ampm}` : `${h12}:${min} ${ampm}`;
-}
+export { formatEventDate, formatTime } from '@/lib/format';

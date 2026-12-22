@@ -34,7 +34,7 @@ export default async function AboutPage() {
     const urls: { href: string; label: string }[] = [];
     for (const e of events) {
       if (!e.sourceLink || !/^https?:\/\//i.test(e.sourceLink)) continue;
-      if (!eventInLocation(e.location, loc)) continue;
+      if (!eventInLocation(e, loc)) continue;
       const label = displayUrl(e.sourceLink);
       if (seen.has(label)) continue;
       seen.add(label);

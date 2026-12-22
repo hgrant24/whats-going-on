@@ -54,7 +54,7 @@ export function googleCalendarUrl(event: Event): string | null {
     params.set('dates', `${ymd(event.startDate)}/${nextDayYmd(event.startDate)}`);
   }
 
-  const location = [event.venue, event.town, 'RI'].filter(Boolean).join(', ');
+  const location = [event.venue, event.town].filter(Boolean).join(', ');
   if (location) params.set('location', location);
 
   const details = [event.description, 'via hansonsguide.com'].filter(Boolean).join('\n\n');
@@ -63,7 +63,7 @@ export function googleCalendarUrl(event: Event): string | null {
   // Weekly recurrence for recurring events
   if (event.isRecurring) {
     const [y, m, d] = event.startDate.split('-').map(Number);
-    const weekday = new Date(y, m - 1, d).getDay();
+    const weekday = new Date(Date.UTC(y, m - 1, d)).getUTCDay();
     const byday = WEEKDAY_TO_BYDAY[weekday];
     if (byday) params.set('recur', `RRULE:FREQ=WEEKLY;BYDAY=${byday}`);
   }

@@ -1,4 +1,5 @@
-import { fetchEvents, groupEvents } from '@/lib/events';
+import { fetchEvents, splitForDisplay } from '@/lib/events';
+import { addDaysISO } from '@/lib/schedule';
 import Header from '@/components/Header';
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
@@ -25,8 +26,9 @@ export default async function DebugPage() {
   if (!DEBUG_ENABLED) notFound();
 
   const start = Date.now();
-  const { events, rawSubmissions, hasApprovedTab, error } = await fetchEvents();
-  const grouped = groupEvents(events);
+  const { events, rawSubmissions, hasApprovedTab, today, error } = await fetchEvents();
+  const { dated, ongoing, happyHours } = splitForDisplay(events);
+  const weekEnd = addDaysISO(today, 7);
   const elapsed = Date.now() - start;
 
   const csvUrl = process.env.GOOGLE_SHEET_CSV_URL;
@@ -46,10 +48,12 @@ export default async function DebugPage() {
           <div><span className="text-stone-400">hasApprovedTab:</span> {String(hasApprovedTab)}</div>
           <div><span className="text-stone-400">error:</span> {error ?? 'none'}</div>
           <div><span className="text-stone-400">events total:</span> {events.length}</div>
-          <div><span className="text-stone-400">tonight:</span> {grouped.tonight.length}</div>
-          <div><span className="text-stone-400">thisWeek:</span> {grouped.thisWeek.length}</div>
-          <div><span className="text-stone-400">upcoming:</span> {grouped.upcoming.length}</div>
-          <div><span className="text-stone-400">recurring:</span> {grouped.recurring.length}</div>
+          <div><span className="text-stone-400">today (Eastern):</span> {today}</div>
+          <div><span className="text-stone-400">today:</span> {dated.filter(e => e.startDate === today).length}</div>
+          <div><span className="text-stone-400">next 7 days:</span> {dated.filter(e => e.startDate! > today && e.startDate! <= weekEnd).length}</div>
+          <div><span className="text-stone-400">later:</span> {dated.filter(e => e.startDate! > weekEnd).length}</div>
+          <div><span className="text-stone-400">ongoing (no dates):</span> {ongoing.length}</div>
+          <div><span className="text-stone-400">happy hours:</span> {happyHours.length}</div>
           <div><span className="text-stone-400">rawSubmissions:</span> {rawSubmissions.length}</div>
           <div>
             <span className="text-stone-400">GOOGLE_SHEET_CSV_URL:</span>{' '}
