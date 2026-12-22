@@ -306,7 +306,8 @@ Rules:
 - SKIP password-protected or members-only placeholder entries (titles starting "Protected:" or "Private:").
 - HAPPY HOURS & drink/food specials (e.g. "$1 oysters Mon–Fri 3–6", "half-price apps weekdays"): return ONE object per venue with category:"Happy Hour", isRecurring:true, weekday EMPTY (even if it runs on specific days), startDate empty, recurrenceRule holding the full day schedule (e.g. "Mon–Fri 3–6 PM"), and description listing the actual deals. Do NOT split a multi-day happy hour into per-day objects.
 - For ONE-TIME events with a specific date, set startDate and leave weekday empty.
-- YEAR: dates with only month+day — use ${year} unless that date already passed, then use ${parseInt(year) + 1}.
+- YEAR: use the year printed on the page. For dates with only month+day — use ${year}; use ${parseInt(year) + 1} ONLY if that lands inside the window above, otherwise skip the event.
+- NEVER change a date's month or move a past date into the future. If the page is about a season or year that is already over (e.g. a summer ${year} series when today is ${today}), those events are finished — leave them out (return [] if that is everything on the page).
 - Skip any one-time event whose date is before ${today}. Include today's events.
 - ORDER the output chronologically, SOONEST upcoming events FIRST. If the page has a very large number of events (e.g. a long concert series), prioritize the next ~8 weeks — list those first so the most relevant upcoming events are never dropped.
 - Infer venue name from page title or context if not explicit. Default town: ${town}.
@@ -359,7 +360,7 @@ Rules:
 - NAMES: use the plain event name — no day-of-week prefix ("WEDNESDAYS: Trivia" → "Trivia").
 - HAPPY HOURS & drink/food specials: return ONE object per venue with category:"Happy Hour", isRecurring:true, weekday EMPTY, startDate empty, recurrenceRule holding the full day schedule (e.g. "Mon–Fri 3–6 PM"), and description listing the actual deals. Do NOT split a multi-day happy hour into per-day objects.
 - For ONE-TIME events with a specific date, set startDate and leave weekday empty.
-- YEAR: if only month+day shown, use ${year} unless past, then ${parseInt(year) + 1}.
+- YEAR: use the year shown. If only month+day is shown, use ${year}; use ${parseInt(year) + 1} ONLY if that lands inside the window above, otherwise skip it. Never change a date's month or move a past date into the future.
 - Skip any one-time event whose date is before ${today}. ORDER the output soonest upcoming first.
 - Infer venue from any logos/name visible in the image. Default town: ${town}.
 - Cost: "Free", "$X", or empty string.
@@ -773,6 +774,82 @@ function inSeason_(rule, ref, date) {
   return skippedMonths_(rule).indexOf(Number(date.slice(5, 7))) === -1;
 }
 
+// ── Guard against made-up dates ─────────────────────────────────────────────
+// Re-reading an old page ("Summer Concerts 2026" in December) can tempt the
+// model into moving last season's dates into the future. Every one-off date
+// is therefore checked against the page's own text before it is saved.
+const MONTH_NAMES_ = ['january','february','march','april','may','june','july','august','september','october','november','december'];
+
+// Every written-out date on the page: [{ m, d, y|null }] — "July 5, 2026",
+// "Jul. 5th", "5 July", "7/5/26", "2026-07-05".
+function datesOnPage_(text) {
+  const t = (text || '').toString().toLowerCase();
+  const out = [];
+  let m;
+  const md = new RegExp('\\b' + MONTH_RE_ + ',?\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b(?!\\s*(?::\\d|am\\b|pm\\b))(?:,?\\s+(\\d{4})\\b)?', 'g');
+  while ((m = md.exec(t))) out.push({ m: MONTHS_[m[1]], d: Number(m[2]), y: m[3] ? Number(m[3]) : null });
+  const dm = new RegExp('\\b(\\d{1,2})(?:st|nd|rd|th)?\\s+(?:of\\s+)?' + MONTH_RE_ + '(?:,?\\s+(\\d{4})\\b)?', 'g');
+  while ((m = dm.exec(t))) out.push({ m: MONTHS_[m[2]], d: Number(m[1]), y: m[3] ? Number(m[3]) : null });
+  const num = /(^|[^\d\/.])(\d{1,2})\/(\d{1,2})(?:\/(\d{2}|\d{4}))?(?![\d\/])/g;
+  while ((m = num.exec(t))) {
+    const y = m[4] ? (m[4].length === 2 ? 2000 + Number(m[4]) : Number(m[4])) : null;
+    out.push({ m: Number(m[2]), d: Number(m[3]), y: y });
+  }
+  const iso = /\b(\d{4})-(\d{2})-(\d{2})\b/g;
+  while ((m = iso.exec(t))) out.push({ m: Number(m[2]), d: Number(m[3]), y: Number(m[1]) });
+  return out.filter(function (x) { return x.m >= 1 && x.m <= 12 && x.d >= 1 && x.d <= 31; });
+}
+
+// Is the page only about dates that are already over? (Needs several dated
+// entries WITH years, none of them upcoming.)
+function pageIsOver_(pageDates, today) {
+  const withYear = pageDates.filter(function (x) { return x.y; });
+  if (withYear.length < 3) return false;
+  const cutoff = addDays_(today, -1);
+  return !withYear.some(function (x) { return isoYmd_(x.y, x.m, x.d) >= cutoff; });
+}
+
+// 'ok' | 'wrong-year' (the page gives that day with a different year) |
+// 'not-on-page' (the page writes its dates out, and this isn't one of them).
+function checkDateAgainstPage_(isoDay, text, pageDates, today) {
+  const p = isoDay.split('-').map(Number);
+  const same = pageDates.filter(function (x) { return x.m === p[1] && x.d === p[2]; });
+  if (same.length) {
+    return same.some(function (x) { return !x.y || x.y === p[0]; }) ? 'ok' : 'wrong-year';
+  }
+  // Pages that don't write dates out (calendar grids, "this Friday") can't be checked
+  if (pageDates.length < 5) return 'ok';
+  const ahead = daysBetween_(today, isoDay);
+  if (ahead >= 0 && ahead <= 8) {
+    const t = (text || '').toString().toLowerCase();
+    const day = DAY_NAMES[weekdayOf_(isoDay)].toLowerCase();
+    if (new RegExp('\\b(tonight|today|tomorrow|' + day + '|' + day.slice(0, 3) + ')\\b').test(t)) return 'ok';
+  }
+  return 'not-on-page';
+}
+
+// Drop one-off events whose dates the page doesn't back up. Weekly (undated)
+// events pass through. Returns the events that are safe to save.
+function dropMadeUpDates_(events, pageText, today) {
+  const pageDates = datesOnPage_(pageText);
+  const over = pageIsOver_(pageDates, today);
+  return events.filter(function (e) {
+    const day = isoDate_(e && e.startDate);
+    if (!day) {
+      // Weekly event: fine unless its season has ended, or the whole page is
+      // about the past and the "weekly" event is tied to those dates.
+      const w = ruleWindow_(e && e.recurrenceRule, today);
+      if (w && w.end && w.end < today) { Logger.log('  skipped (season is over): ' + e.name); return false; }
+      if (over && w) { Logger.log('  skipped (page is about past dates): ' + e.name); return false; }
+      return true;
+    }
+    if (over) { Logger.log('  skipped (page is about past dates): ' + e.name + ' ' + day); return false; }
+    const verdict = checkDateAgainstPage_(day, pageText, pageDates, today);
+    if (verdict !== 'ok') { Logger.log('  skipped (' + verdict + '): ' + e.name + ' ' + day); return false; }
+    return true;
+  });
+}
+
 // ── "Is this the same event?" ──────────────────────────────────────────────
 // The same event comes back worded differently each time a page is read
 // ("Trivia", "Trivia Night", "WEDNESDAYS: Trivia").
@@ -949,7 +1026,7 @@ function findStoredWeekly_(undated, e, name) {
 // Adds new events; for weekly events already stored, confirms them instead
 // (fresh "Last verified" date, and the time/rule if the venue changed them).
 // Returns { added, confirmed }.
-function writeEvents(approvedSheet, events, sourceUrl, submittedBy, index, location, townHint) {
+function writeEvents(approvedSheet, events, sourceUrl, submittedBy, index, location, townHint, latestDate) {
   const today       = todayIso_();
   const cutoff      = addDays_(today, -1);
   const townDefault = (townHint || location || DEFAULT_TOWN).toString().trim();
@@ -964,6 +1041,7 @@ function writeEvents(approvedSheet, events, sourceUrl, submittedBy, index, locat
     // Require a date OR a recurring flag (undated recurring → weekly / ongoing)
     if (!startDate && !e.isRecurring) continue;
     if (startDate && startDate < cutoff) continue;
+    if (startDate && latestDate && startDate > latestDate) continue; // beyond the look-ahead window
 
     const startTime = normTime_(e.startTime);
     const endTime   = normTime_(e.endTime);
@@ -1214,8 +1292,9 @@ function processNewSubmissionsLocked_(opts) {
       if (url) {
         const pageText = fetchPageText(url);
         if (pageText) {
-          const ev = callClaude(pageText, url, townHint);
-          Logger.log('  URL → ' + ev.length + ' events');
+          const got = callClaude(pageText, url, townHint);
+          const ev  = dropMadeUpDates_(got, pageText, today);
+          Logger.log('  URL → ' + ev.length + ' events' + (got.length !== ev.length ? ' (' + (got.length - ev.length) + ' dropped: dates not on the page)' : ''));
           allEvents = allEvents.concat(ev);
         } else {
           Logger.log('  URL fetch failed: ' + url);
@@ -1225,7 +1304,7 @@ function processNewSubmissionsLocked_(opts) {
       // 2. Notes → extract if it looks like a schedule
       if (notes && looksLikeEventSchedule(notes)) {
         Utilities.sleep(1000);
-        const ev = callClaudeWithNotes(notes, url || 'Pasted schedule', townHint);
+        const ev = dropMadeUpDates_(callClaudeWithNotes(notes, url || 'Pasted schedule', townHint), notes, today);
         Logger.log('  Notes → ' + ev.length + ' events');
         allEvents = allEvents.concat(ev);
       }
@@ -1262,7 +1341,9 @@ function processNewSubmissionsLocked_(opts) {
       const prepared = normalizeRecurring(allEvents);
       const oneOffs  = prepared.filter(function (e) { return isoDate_(e.startDate) >= today; }).length;
 
-      const res = writeEvents(approvedSheet, prepared, url || imageValue || 'manual', submittedBy, index, location, townHint);
+      // A re-scan only looks MONTHS_AHEAD months out; anything later is a guess
+      const latest = wasRecheck ? addDays_(today, MONTHS_AHEAD * 31 + 14) : '';
+      const res = writeEvents(approvedSheet, prepared, url || imageValue || 'manual', submittedBy, index, location, townHint, latest);
       totalAdded += res.added;
       totalConfirmed += res.confirmed;
       Logger.log('  → ' + res.added + ' added, ' + res.confirmed + ' still running');
@@ -2298,6 +2379,64 @@ function wakeDormantSources_(ss) {
     n++;
   }
   return n;
+}
+
+// ── Run after a big re-scan if odd dates showed up: removeMadeUpDates ───────
+// Re-reads each web page that added dated events in the last few days (no
+// Claude calls, so it costs nothing) and removes the events whose dates the
+// page doesn't actually list. Makes a backup tab first; undoTidyUp restores it.
+function removeMadeUpDates(daysBack) {
+  const ss    = SpreadsheetApp.getActiveSpreadsheet();
+  const today = todayIso_();
+  const since = addDays_(today, -(typeof daysBack === 'number' ? daysBack : 3));
+  const lock  = LockService.getScriptLock();
+  lock.waitLock(60 * 1000);
+  try {
+    const sheet = getOrCreateApprovedSheet(ss);
+    const data  = sheet.getDataRange().getDisplayValues();
+    const ci    = approvedCols_(data[0]);
+    const rows  = data.slice(1);
+    const latest = addDays_(today, MONTHS_AHEAD * 31 + 14);
+
+    const bySource = {};
+    rows.forEach(function (r, i) {
+      const src = (r[ci.src] || '').toString().trim();
+      const day = isoDate_(r[ci.date]);
+      if (!day || day < today || !/^https?:\/\//i.test(src) || src.indexOf('drive.google.com') !== -1) return;
+      if (isoDate_(r[ci.verified]) < since) return;
+      (bySource[src] || (bySource[src] = [])).push(i);
+    });
+
+    const remove = {};
+    const started = Date.now();
+    Object.keys(bySource).forEach(function (src) {
+      if (Date.now() - started > 4.5 * 60 * 1000) { Logger.log('Out of time — run again to check: ' + src); return; }
+      let text = '';
+      try { text = fetchPageText(src) || ''; } catch (err) { text = ''; }
+      if (!text) { Logger.log('Could not read ' + src + ' — its events were left alone.'); return; }
+      const pageDates = datesOnPage_(text);
+      const over = pageIsOver_(pageDates, today);
+      bySource[src].forEach(function (i) {
+        const day = isoDate_(rows[i][ci.date]);
+        const verdict = over ? 'page is about past dates'
+          : day > latest ? 'too far ahead'
+          : checkDateAgainstPage_(day, text, pageDates, today);
+        if (verdict !== 'ok') {
+          remove[i] = true;
+          Logger.log('Removing: ' + day + ' ' + rows[i][ci.name] + ' @ ' + rows[i][ci.venue] + ' (' + verdict + ')');
+        }
+      });
+    });
+
+    const n = Object.keys(remove).length;
+    if (!n) { Logger.log('Checked ' + Object.keys(bySource).length + ' pages — every date checks out. Nothing removed.'); return; }
+    const stamp = Utilities.formatDate(new Date(), EASTERN, 'yyyy-MM-dd HH.mm.ss');
+    sheet.copyTo(ss).setName(stamp + BACKUP_SUFFIX);
+    rewriteApproved_(sheet, rows.filter(function (r, i) { return !remove[i]; }));
+    Logger.log('Removed ' + n + ' events with dates their page does not list. Backup tab: "' + stamp + BACKUP_SUFFIX + '".');
+  } finally {
+    lock.releaseLock();
+  }
 }
 
 // Puts the Approved Events tab back from the most recent backup tab.
