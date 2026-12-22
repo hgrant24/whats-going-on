@@ -809,6 +809,43 @@ function pageIsOver_(pageDates, today) {
   return !withYear.some(function (x) { return isoYmd_(x.y, x.m, x.d) >= cutoff; });
 }
 
+// Holidays a page may name instead of writing the date ("New Year's Day –
+// Polar Dive"). Returns a pattern for the holiday that falls on isoDay, or ''.
+function holidayPattern_(isoDay) {
+  const p = isoDay.split('-').map(Number);
+  const y = p[0], m = p[1], d = p[2];
+  const dow = weekdayOf_(isoDay);
+  const nth = Math.ceil(d / 7);
+  const last = addDays_(isoDay, 7).slice(5, 7) !== isoDay.slice(5, 7);
+  if (m === 1 && d === 1)   return "new year.?s day|new years day|nyd\\b";
+  if (m === 12 && d === 31) return "new year.?s eve|new years eve|nye\\b";
+  if (m === 12 && d === 24) return 'christmas eve';
+  if (m === 12 && d === 25) return 'christmas';
+  if (m === 2 && d === 14)  return 'valentine';
+  if (m === 3 && d === 17)  return 'st\\.? patrick|saint patrick|st\\.? paddy';
+  if (m === 5 && d === 5)   return 'cinco de mayo';
+  if (m === 6 && d === 19)  return 'juneteenth';
+  if (m === 7 && d === 4)   return 'fourth of july|4th of july|independence day';
+  if (m === 10 && d === 31) return 'halloween';
+  if (m === 11 && d === 11) return 'veterans day|veteran.?s day';
+  if (m === 1 && dow === 1 && nth === 3)  return 'mlk|martin luther king';
+  if (m === 2 && dow === 1 && nth === 3)  return 'presidents.? day|president.?s day';
+  if (m === 5 && dow === 0 && nth === 2)  return 'mother.?s day';
+  if (m === 5 && dow === 1 && last)       return 'memorial day';
+  if (m === 6 && dow === 0 && nth === 3)  return 'father.?s day';
+  if (m === 9 && dow === 1 && nth === 1)  return 'labor day';
+  if (m === 11 && dow === 4 && nth === 4) return 'thanksgiving';
+  if (m === 11 && dow === 5 && d > 1 && Math.ceil((d - 1) / 7) === 4) return 'black friday';
+  // Easter Sunday (Gregorian computus)
+  const a = y % 19, b = Math.floor(y / 100), c = y % 100;
+  const h = (19 * a + b - Math.floor(b / 4) - Math.floor((b - Math.floor((b + 8) / 25) + 1) / 3) + 15) % 30;
+  const i = (32 + 2 * (b % 4) + 2 * Math.floor(c / 4) - h - (c % 4)) % 7;
+  const k = Math.floor((a + 11 * h + 22 * i) / 451);
+  const em = Math.floor((h + i - 7 * k + 114) / 31), ed = ((h + i - 7 * k + 114) % 31) + 1;
+  if (m === em && d === ed) return 'easter';
+  return '';
+}
+
 // 'ok' | 'wrong-year' (the page gives that day with a different year) |
 // 'not-on-page' (the page writes its dates out, and this isn't one of them).
 function checkDateAgainstPage_(isoDay, text, pageDates, today) {
@@ -819,9 +856,11 @@ function checkDateAgainstPage_(isoDay, text, pageDates, today) {
   }
   // Pages that don't write dates out (calendar grids, "this Friday") can't be checked
   if (pageDates.length < 5) return 'ok';
+  const t = (text || '').toString().toLowerCase();
+  const holiday = holidayPattern_(isoDay);
+  if (holiday && new RegExp('\\b(' + holiday + ')').test(t)) return 'ok';
   const ahead = daysBetween_(today, isoDay);
   if (ahead >= 0 && ahead <= 8) {
-    const t = (text || '').toString().toLowerCase();
     const day = DAY_NAMES[weekdayOf_(isoDay)].toLowerCase();
     if (new RegExp('\\b(tonight|today|tomorrow|' + day + '|' + day.slice(0, 3) + ')\\b').test(t)) return 'ok';
   }
