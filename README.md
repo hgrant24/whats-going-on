@@ -76,6 +76,17 @@ Open http://localhost:3001 (or whatever port Next picks).
 
 ---
 
+### Tests
+
+```bash
+npm test
+```
+
+Runs `scripts/tests/script.test.js` against `scripts/extract-events.gs` in a fake
+Apps Script environment (`scripts/tests/harness.js`) — no Google account, network
+or Claude calls. Covers what counts as an event, how weekly events are stored and
+confirmed, venue spellings, Sunday housekeeping and the weekly check email.
+
 ## Environment variables
 
 | Variable | Description |

@@ -6,7 +6,8 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "test": "node --test scripts/tests/script.test.js"
   },
   "dependencies": {
     "@vercel/analytics": "^2.0.1",

@@ -24,6 +24,14 @@
  *
  * If image submissions error with "You do not have permission to call
  * DriveApp.getFileById", run authorizeDrive once and approve the prompt.
+ *
+ * Weekly check: after the Wednesday email goes out, the script emails YOU a
+ * short report — did the Sunday scan run, which sources failed, how many
+ * events each area has, and what Claude cost that week. It goes to the account
+ * that owns the triggers; to send it elsewhere add a Script Property
+ * OWNER_EMAIL. To see it right away: Function dropdown → sendHealthReportNow.
+ *
+ * Tests: `npm test` in the website repo runs scripts/tests/ against this file.
  */
 
 // ═══════════════════════════════════════════════════════════════════════════
@@ -408,11 +416,34 @@ function callClaudeApi(payload) {
     throw new Error('Claude returned no text content.');
   }
 
+  noteUsage_(body.usage);
   const continuation = body.content[0].text.trim();
   Logger.log('  Claude stop_reason=' + body.stop_reason + ', length=' + continuation.length);
   Logger.log('  Claude (first 400 chars):\n' + continuation.substring(0, 400));
   // stop_reason "max_tokens" means the JSON was truncated — extractJsonArray repairs it.
   return extractJsonArray(continuation);
+}
+
+// Running total of Claude usage since the last weekly check email, so the
+// email can say what the week cost. Never allowed to break a scan.
+const USAGE_PROP = 'CLAUDE_USAGE';
+const PRICE_IN_PER_MTOK  = 1; // Claude Haiku 4.5, US dollars per million tokens
+const PRICE_OUT_PER_MTOK = 5;
+
+function noteUsage_(usage) {
+  try {
+    if (!usage) return;
+    const props = PropertiesService.getScriptProperties();
+    const u = JSON.parse(props.getProperty(USAGE_PROP) || '{}');
+    u.since  = u.since || todayIso_();
+    u.calls  = (u.calls  || 0) + 1;
+    u.input  = (u.input  || 0) + (usage.input_tokens || 0) +
+               (usage.cache_creation_input_tokens || 0) + (usage.cache_read_input_tokens || 0);
+    u.output = (u.output || 0) + (usage.output_tokens || 0);
+    props.setProperty(USAGE_PROP, JSON.stringify(u));
+  } catch (err) {
+    Logger.log('  (usage not recorded: ' + err.message + ')');
+  }
 }
 
 function extractJsonArray(text) {
@@ -1002,10 +1033,29 @@ function isFoodDeal_(e) {
 }
 
 // Applied to everything Claude returns, before it is counted or saved.
+// ── Not events: placeholders ───────────────────────────────────────────────
+// "Trivia Nights — Recurring (frequency not specified)", "Specials being
+// updated", "See venue for current schedule": the page mentions something but
+// gives no day, so there is nothing a reader can act on. Only undated entries
+// whose rule names no weekday are checked.
+const PLACEHOLDER_RE_ = new RegExp(
+  '\\bnot specified\\b|\\bschedule (?:varies|available|not|tbd)\\b|\\bbeing updated\\b|' +
+  '\\bsee (?:the |our |their )?(?:venue|website|facebook|instagram)\\b|' +
+  '\\b(?:check|visit|call) (?:the |our |their )?(?:venue|website|facebook|instagram)\\b|' +
+  '\\b(?:tbd|tba|to be announced|to be determined)\\b', 'i');
+
+function isPlaceholder_(e) {
+  if (!e || isoDate_(e.startDate)) return false;
+  const rule = (e.recurrenceRule || '').toString();
+  if (parseDays_(rule).length > 0) return false;
+  return PLACEHOLDER_RE_.test(rule);
+}
+
 function dropNonEvents_(events) {
   return (events || []).filter(function (e) {
     if (!e || !e.name || isJunkName_(e.name)) return false;
     if (isOpeningHours_(e)) { Logger.log('  skipped (opening hours, not an event): ' + e.name); return false; }
+    if (isPlaceholder_(e)) { Logger.log('  skipped (no day or schedule given): ' + e.name); return false; }
     if ((isSpecialsMenu_(e) || isFoodDeal_(e)) && (e.category || '') !== 'Happy Hour') e.category = 'Happy Hour';
     return true;
   });
@@ -1045,6 +1095,59 @@ function venuesMatch_(a, b) {
   if (!va || !vb) return va === vb;
   return va === vb || va.indexOf(vb + ' ') === 0 || vb.indexOf(va + ' ') === 0;
 }
+
+// ── One spelling per venue ─────────────────────────────────────────────────
+// Each scan can word a venue slightly differently ("Walt & Whitman Brewing" /
+// "Walt and Whitman Brewing Company"), which splits its listings in two on the
+// site. A new row therefore reuses the spelling already stored for that venue.
+const SHARED_HOST_RE_ = /(facebook|instagram|google|eventbrite|bandsintown|ticketmaster|linktr)\./i;
+
+function sourceHost_(url) {
+  const m = /^https?:\/\/(?:www\.)?([^\/?#\s]+)/i.exec((url || '').toString().trim());
+  return m && !SHARED_HOST_RE_.test(m[1] + '.') ? m[1].toLowerCase() : '';
+}
+function venueKey_(v) {
+  return normVenue_((v || '').toString().replace(/&/g, ' and '))
+    .replace(/\b(company|co|inc|llc)\b/g, ' ').replace(/\s+/g, ' ').trim();
+}
+// A venue's own first word ("benjamins"), unless it is too short or just a town.
+function venueLead_(key) {
+  const w = (key || '').split(' ')[0] || '';
+  return w.length >= 4 && !hubFromTown_(w) ? w : '';
+}
+function venueEntry_(venue, src) {
+  const v = (venue || '').toString().trim();
+  return { venue: v, key: venueKey_(v), host: sourceHost_(src) };
+}
+
+// `known` is a list of venueEntry_() for the rows already stored. Returns the
+// spelling to use for `venue`: the most common stored spelling of the same
+// place, or `venue` itself when the place is new.
+function pickVenueSpelling_(venue, src, known) {
+  const mine = venueEntry_(venue, src);
+  if (!mine.key) return mine.venue;
+
+  const sameHost = known.filter(function (k) { return k.key && mine.host && k.host === mine.host; });
+  // A venue's own website: every name stored from it starts with the same word
+  const lead = venueLead_(mine.key);
+  const ownSite = !!lead && sameHost.length > 0 &&
+    sameHost.every(function (k) { return venueLead_(k.key) === lead; });
+
+  const tally = {}, order = [];
+  known.forEach(function (k) {
+    if (!k.key) return;
+    const same = k.key === mine.key ||
+      (mine.host && k.host === mine.host &&
+        (ownSite || k.key.indexOf(mine.key + ' ') === 0 || mine.key.indexOf(k.key + ' ') === 0));
+    if (!same) return;
+    if (!(k.venue in tally)) { tally[k.venue] = 0; order.push(k.venue); }
+    tally[k.venue]++;
+  });
+  let best = mine.venue, bestN = 0;
+  order.forEach(function (v) { if (tally[v] > bestN) { best = v; bestN = tally[v]; } });
+  return best;
+}
+
 function timesCompatible_(a, b) {
   const ta = normTime_(a), tb = normTime_(b);
   return !ta || !tb || ta === tb;
@@ -1066,10 +1169,12 @@ function eventKey(venue, name, date) {
 function buildExistingIndex(approvedSheet) {
   const keys = new Set();
   const undated = [];
+  const venues = [];
   const vals = approvedSheet.getDataRange().getDisplayValues();
   for (let i = 1; i < vals.length; i++) {
     const name = (vals[i][0] || '').toString().trim();
     if (!name) continue;
+    venues.push(venueEntry_(vals[i][1], vals[i][10]));
     const date = isoDate_(vals[i][4]);
     keys.add(eventKey(vals[i][1], name, date));
     if (!date) {
@@ -1079,7 +1184,7 @@ function buildExistingIndex(approvedSheet) {
       });
     }
   }
-  return { keys: keys, undated: undated };
+  return { keys: keys, undated: undated, venues: venues };
 }
 
 const WEEKDAY_MAP = {
@@ -1171,10 +1276,14 @@ function writeEvents(approvedSheet, events, sourceUrl, submittedBy, index, locat
   const confirmRows = {};
   let added = 0;
 
-  for (const e of events) {
-    if (!e || !e.name) continue;
+  if (!index.venues) index.venues = [];
+
+  for (const given of events) {
+    if (!given || !given.name) continue;
+    // Same venue as before → same spelling as before
+    const e = Object.assign({}, given, { venue: pickVenueSpelling_(given.venue, sourceUrl, index.venues) });
     const name = cleanName_(e.name);
-    if (isJunkName_(e.name) || isJunkName_(name) || isOpeningHours_(e)) continue;
+    if (isJunkName_(e.name) || isJunkName_(name) || isOpeningHours_(e) || isPlaceholder_(e)) continue;
     const startDate = isoDate_(e.startDate);
     // Require a date OR a recurring flag (undated recurring → weekly / ongoing)
     if (!startDate && !e.isRecurring) continue;
@@ -1233,6 +1342,7 @@ function writeEvents(approvedSheet, events, sourceUrl, submittedBy, index, locat
       (submittedBy       || '').toString().trim(),
       hub,
     ]);
+    index.venues.push(venueEntry_(e.venue, sourceUrl));
     if (!startDate) {
       index.undated.push({ row: 0, name: name, venue: e.venue, category: e.category, startTime: startTime, endTime: endTime, rule: rule });
     }
@@ -2070,8 +2180,22 @@ function sendResend(key, from, to, subject, html) {
   return true;
 }
 
-// Wednesday 8 AM trigger → one digest per town to its active subscribers
+// Wednesday 8 AM trigger → one digest per town to its active subscribers,
+// then a short "is everything healthy?" email to the owner.
 function sendWeeklyEmails() {
+  const digest = { sent: 0, failed: 0, towns: 0, error: '' };
+  try {
+    sendWeeklyDigests_(digest);
+  } catch (err) {
+    digest.error = err.message;
+    throw err;
+  } finally {
+    try { sendHealthReport(digest); }
+    catch (err) { Logger.log('Weekly check email failed: ' + err.message); }
+  }
+}
+
+function sendWeeklyDigests_(digest) {
   const props = PropertiesService.getScriptProperties();
   const key   = props.getProperty('RESEND_API_KEY');
   if (!key) { Logger.log('RESEND_API_KEY not set — skipping weekly email.'); return; }
@@ -2091,20 +2215,137 @@ function sendWeeklyEmails() {
     (byTown[town] = byTown[town] || []).push(email);
   }
 
-  let sentTotal = 0;
   for (const town in byTown) {
     const evs = gatherUpcomingEvents(town);
     if (!evs.length) { Logger.log('No upcoming events for ' + town + ' — skipping send.'); continue; }
     const body    = buildEmailBody(town, evs);
     const subject = 'This week in ' + town + ': ' + evs.length + ' thing' + (evs.length === 1 ? '' : 's') + ' to do';
+    digest.towns++;
     for (const email of byTown[town]) {
-      if (sendResend(key, from, email, subject, body + unsubFooter(email, town))) sentTotal++;
+      if (sendResend(key, from, email, subject, body + unsubFooter(email, town))) digest.sent++;
+      else digest.failed++;
       Utilities.sleep(600); // stay under Resend rate limits
     }
     Logger.log('Sent ' + byTown[town].length + ' for ' + town + ' (' + evs.length + ' events)');
   }
-  Logger.log('Weekly email done. Total sent: ' + sentTotal);
+  Logger.log('Weekly email done. Total sent: ' + digest.sent);
 }
+
+// ═══════════════════════════════════════════════════════════════════════════
+// WEEKLY CHECK — one short email to the owner
+// ═══════════════════════════════════════════════════════════════════════════
+// Says whether the week's scan ran, what failed, how many events each area
+// has coming up, and what Claude cost. Goes to the OWNER_EMAIL script
+// property, or to the account that owns the triggers when that isn't set.
+
+// Works out the state of the system. Returns { problems: [...], facts: [...] }.
+function healthSummary_(digest) {
+  const ss       = SpreadsheetApp.getActiveSpreadsheet();
+  const today    = todayIso_();
+  const problems = [];
+  const facts    = [];
+
+  // Sources
+  const raw  = getRawSheet(ss).getDataRange().getDisplayValues();
+  const pc   = findCol(raw[0], 'processed');
+  const uc   = findCol(raw[0], 'url');
+  const nc   = findCol(raw[0], 'notes');
+  const rc   = findCol(raw[0], 'rescan');
+  let total = 0, errors = [], held = 0, waiting = 0, active = 0, scannedThisWeek = 0, newest = '';
+  for (let i = 1; i < raw.length; i++) {
+    const url   = uc !== -1 ? (raw[i][uc] || '').toString().trim() : '';
+    const notes = nc !== -1 ? (raw[i][nc] || '').toString().trim() : '';
+    if (!url && !notes) continue;
+    total++;
+    const status = pc !== -1 ? (raw[i][pc] || '').toString().trim() : '';
+    const policy = rc !== -1 ? (raw[i][rc] || '').toString().trim().toLowerCase().split(':')[0] : '';
+    const label  = (url || notes).substring(0, 70);
+    if (status.indexOf('error') === 0) errors.push(label + ' — ' + status.replace(/^error:?\s*/, ''));
+    else if (status.indexOf('held') === 0) held++;
+    else if (status.indexOf('done') !== 0) waiting++;
+    if (policy !== 'no' && url) active++;
+    const last = lastScanDate_(status);
+    if (last > newest) newest = last;
+    if (last && daysBetween_(last, today) <= 8) scannedThisWeek++;
+  }
+  facts.push(total + ' sources, ' + active + ' still being re-read; ' + scannedThisWeek + ' read in the last 8 days' +
+    (newest ? ' (latest ' + newest + ')' : ''));
+  if (active > 0 && scannedThisWeek === 0) {
+    problems.push('No source has been read in the last 8 days' + (newest ? ' (the latest was ' + newest + ')' : '') +
+      '. The Sunday scan may not be running — check the triggers in Apps Script.');
+  }
+  if (errors.length) {
+    problems.push(errors.length + ' source' + (errors.length === 1 ? '' : 's') + ' failed: ' +
+      errors.slice(0, 6).join('; ') + (errors.length > 6 ? '; and ' + (errors.length - 6) + ' more' : '') +
+      '. Run resetErrors, then runNow, to try them again.');
+  }
+  if (held)    problems.push(held + ' submission' + (held === 1 ? ' is' : 's are') + ' being held by the flood guard. Run releaseHeld to let them through.');
+  if (waiting) problems.push(waiting + ' submission' + (waiting === 1 ? ' has' : 's have') + ' not been processed yet. Run runNow if this number is not shrinking.');
+
+  // Events
+  const approved = ss.getSheetByName(APPROVED_SHEET_NAME);
+  const all  = approved ? approved.getDataRange().getDisplayValues() : [[]];
+  const locCol = approvedCols_(all[0]).loc;
+  const inArea = {};
+  for (let i = 1; i < all.length; i++) {
+    const hub = locCol !== -1 ? (all[i][locCol] || '').toString().trim() : '';
+    if (hub) inArea[hub] = (inArea[hub] || 0) + 1;
+  }
+  const perArea = KNOWN_HUBS.map(function (hub) {
+    const n = gatherUpcomingEvents(hub).length;
+    // An area nobody has added sources for yet is empty on purpose, not broken
+    if (n === 0 && inArea[hub]) problems.push(hub + ' has nothing listed for the next 7 days.');
+    return hub + ' ' + n;
+  });
+  facts.push(Math.max(0, all.length - 1) + ' rows in the sheet. Listed for the next 7 days: ' + perArea.join(', '));
+
+  // Digest
+  if (digest) {
+    facts.push('Wednesday email: ' + digest.sent + ' sent across ' + digest.towns + ' area' + (digest.towns === 1 ? '' : 's'));
+    if (digest.failed) problems.push(digest.failed + ' subscriber email' + (digest.failed === 1 ? '' : 's') + ' failed to send. Check the Resend dashboard.');
+    if (digest.error)  problems.push('The Wednesday email stopped with an error: ' + digest.error);
+  }
+
+  // Claude usage since the last check
+  let usage = {};
+  try { usage = JSON.parse(PropertiesService.getScriptProperties().getProperty(USAGE_PROP) || '{}'); } catch (err) {}
+  if (usage.calls) {
+    const cost = (usage.input || 0) / 1e6 * PRICE_IN_PER_MTOK + (usage.output || 0) / 1e6 * PRICE_OUT_PER_MTOK;
+    facts.push('Claude since ' + usage.since + ': ' + usage.calls + ' pages read, about $' + cost.toFixed(2) +
+      ' (' + Math.round((usage.input || 0) / 1000) + 'k tokens in, ' + Math.round((usage.output || 0) / 1000) + 'k out)');
+  } else {
+    facts.push('Claude: no pages read since the last check');
+  }
+
+  return { problems: problems, facts: facts };
+}
+
+function sendHealthReport(digest) {
+  const props = PropertiesService.getScriptProperties();
+  const key   = props.getProperty('RESEND_API_KEY');
+  const h     = healthSummary_(digest);
+  Logger.log('Weekly check — ' + (h.problems.length ? h.problems.length + ' problem(s)' : 'all good') + '\n' +
+    h.problems.concat(h.facts).join('\n'));
+  if (!key) { Logger.log('RESEND_API_KEY not set — weekly check not emailed.'); return h; }
+
+  const to = (props.getProperty('OWNER_EMAIL') || Session.getEffectiveUser().getEmail() || '').toString().trim();
+  if (!to) { Logger.log('No owner address — set the OWNER_EMAIL script property.'); return h; }
+  const from = props.getProperty('RESEND_FROM') || "What's Going On <events@hansonsguide.com>";
+  const n = h.problems.length;
+  const subject = "What's Going On weekly check: " + (n ? n + ' thing' + (n === 1 ? '' : 's') + ' to look at' : 'all good');
+  const list = function (items) { return '<ul>' + items.map(function (t) { return '<li>' + esc(t) + '</li>'; }).join('') + '</ul>'; };
+  const html = '<div style="font-family:system-ui,sans-serif;font-size:15px;line-height:1.5;color:#111">' +
+    (n ? '<p><b>Needs a look</b></p>' + list(h.problems) : '<p><b>Everything ran normally this week.</b></p>') +
+    '<p><b>This week</b></p>' + list(h.facts) + '</div>';
+  if (sendResend(key, from, to, subject, html)) {
+    props.deleteProperty(USAGE_PROP); // start next week's count from zero
+    Logger.log('Weekly check sent.');
+  }
+  return h;
+}
+
+// Run by hand to see the weekly check now (it is emailed to you as well).
+function sendHealthReportNow() { sendHealthReport(null); }
 
 // Preview: emails this week's Bristol digest to YOU only
 function sendWeeklyTest() {
@@ -2243,7 +2484,7 @@ function oldLooseWeekday_(value) {
 function tidyRows_(header, rows, today, opts) {
   opts = opts || {};
   const ci = approvedCols_(header);
-  const stats = { before: rows.length, blank: 0, junk: 0, over: 0, stale: 0, foldedIntoWeekly: 0, duplicates: 0, tagged: 0, townFixed: 0, after: 0 };
+  const stats = { before: rows.length, blank: 0, junk: 0, over: 0, stale: 0, foldedIntoWeekly: 0, duplicates: 0, tagged: 0, townFixed: 0, venueFixed: 0, after: 0 };
   const cell = function (r, i) { return (r[i] || '').toString().trim(); };
   const isRec = function (r) { return /^(yes|true|y)$/i.test(cell(r, ci.rec)); };
   const isHH  = function (r) { return cell(r, ci.cat).toLowerCase() === 'happy hour'; };
@@ -2283,6 +2524,13 @@ function tidyRows_(header, rows, today, opts) {
     r[ci.st]   = normTime_(r[ci.st]) || cell(r, ci.st);
     r[ci.et]   = normTime_(r[ci.et]) || cell(r, ci.et);
     r[ci.verified] = isoDate_(r[ci.verified]) || cell(r, ci.verified);
+  });
+
+  // One spelling per venue (the most common one already in the sheet)
+  const knownVenues = live.map(function (r) { return venueEntry_(r[ci.venue], cell(r, ci.src)); });
+  live.forEach(function (r) {
+    const v = pickVenueSpelling_(r[ci.venue], cell(r, ci.src), knownVenues);
+    if (v && v !== cell(r, ci.venue)) { r[ci.venue] = v; stats.venueFixed++; }
   });
 
   const cutoff  = addDays_(today, -2);
@@ -2345,8 +2593,10 @@ function tidyRows_(header, rows, today, opts) {
   const keptUndated = [];
   undated.forEach(function (r) {
     const verified = isoDate_(r[ci.verified]);
+    // Happy hours and specials expire like everything else: a deal the venue
+    // stopped listing months ago is the most likely thing here to be wrong.
+    if (verified && daysBetween_(verified, today) > RECURRING_KEEP_DAYS) { stats.stale++; return; }
     if (!isHH(r)) {
-      if (verified && daysBetween_(verified, today) > RECURRING_KEEP_DAYS) { stats.stale++; return; }
       const w = ruleWindow_(cell(r, ci.rule), verified || today);
       if (w && w.end && w.end < addDays_(today, -14)) { stats.over++; return; }
     }
