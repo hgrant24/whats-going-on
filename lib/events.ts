@@ -3,7 +3,7 @@ import { Event, EventsData, RawSubmission } from '@/types/event';
 import { cleanTown, hubForEvent, hubFromTown } from '@/lib/locations';
 import { isHappyHour } from '@/lib/happyHour';
 import { mergeDuplicates } from '@/lib/dedupe';
-import { expandRecurring, inSeason, todayISO } from '@/lib/schedule';
+import { expandRecurring, inSeason, isPlaceholder, isStale, todayISO } from '@/lib/schedule';
 
 function normalizeKey(key: string): string {
   return key.toLowerCase().trim().replace(/\s+/g, '_').replace(/[^a-z0-9_]/g, '');
@@ -137,8 +137,10 @@ export function buildEvents(parsed: Event[], today: string): Event[] {
   const dated = clean.filter(
     e => e.startDate && e.startDate >= today && (!e.isRecurring || inSeason(e, e.startDate, today)),
   );
-  const undated = clean.filter(e => !e.startDate);
-  const happyHours = undated.filter(isHappyHour);
+  // Undated rows with no day or schedule at all ("frequency not specified") say nothing useful
+  const undated = clean.filter(e => !e.startDate && !isPlaceholder(e));
+  // A deal the venue's page stopped listing months ago is probably gone — same rule as weekly events
+  const happyHours = undated.filter(e => isHappyHour(e) && !isStale(e, today));
   const { occurrences, unplaced } = expandRecurring(undated.filter(e => !isHappyHour(e)), today);
 
   return mergeDuplicates([...dated, ...occurrences, ...unplaced, ...happyHours]);

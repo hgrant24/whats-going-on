@@ -204,6 +204,31 @@ function freshDays(e: Event): number {
   const rereadable = /^https?:\/\//.test(src) && !src.includes('drive.google.com');
   return rereadable ? RECURRING_FRESH_DAYS : RECURRING_FRESH_DAYS_MANUAL;
 }
+/** Has this weekly / ongoing row gone too long without its source confirming it? */
+export function isStale(e: Event, today: string): boolean {
+  if (!e.lastVerified || !/^\d{4}-\d{2}-\d{2}/.test(e.lastVerified)) return false;
+  return daysBetween(e.lastVerified.slice(0, 10), today) > freshDays(e);
+}
+
+/**
+ * "Trivia Nights — Recurring (frequency not specified)", "Specials being
+ * updated", "See venue for current schedule": the source mentioned something
+ * but gave no day, so there is nothing a reader can act on. Only undated rows
+ * whose rule names no weekday count. (Same rule as the script's isPlaceholder_.)
+ */
+const PLACEHOLDER_RE = new RegExp(
+  '\\bnot specified\\b|\\bschedule (?:varies|available|not|tbd)\\b|\\bbeing updated\\b|' +
+    '\\bsee (?:the |our |their )?(?:venue|website|facebook|instagram)\\b|' +
+    '\\b(?:check|visit|call) (?:the |our |their )?(?:venue|website|facebook|instagram)\\b|' +
+    '\\b(?:tbd|tba|to be announced|to be determined)\\b',
+  'i',
+);
+export function isPlaceholder(e: Event): boolean {
+  if (e.startDate) return false;
+  const rule = e.recurrenceRule ?? '';
+  return parseDays(rule).length === 0 && PLACEHOLDER_RE.test(rule);
+}
+
 /** How far ahead weekly events are turned into dates. */
 export const EXPAND_DAYS = 56;
 
@@ -224,9 +249,7 @@ export function expandRecurring(
 
   for (const e of rows) {
     // Stale: the source hasn't confirmed this event recently — stop showing it
-    if (e.lastVerified && /^\d{4}-\d{2}-\d{2}/.test(e.lastVerified)) {
-      if (daysBetween(e.lastVerified.slice(0, 10), today) > freshDays(e)) continue;
-    }
+    if (isStale(e, today)) continue;
 
     // Its season has ended ("through November 5") — it's over, drop it
     if (seasonOver(e, today)) continue;
