@@ -304,7 +304,8 @@ Rules:
 - isRecurring is ONLY for things on a repeating weekly/monthly pattern. An event on one date, or a short run of specific dates, is NOT recurring — list each date as its own one-time event.
 - NAMES: use the plain event name exactly as the venue would say it, the same way every time — no day-of-week prefix ("WEDNESDAYS: Trivia" → "Trivia"), no dates in the name.
 - SKIP password-protected or members-only placeholder entries (titles starting "Protected:" or "Private:").
-- HAPPY HOURS & drink/food specials (e.g. "$1 oysters Mon–Fri 3–6", "half-price apps weekdays"): return ONE object per venue with category:"Happy Hour", isRecurring:true, weekday EMPTY (even if it runs on specific days), startDate empty, recurrenceRule holding the full day schedule (e.g. "Mon–Fri 3–6 PM"), and description listing the actual deals. Do NOT split a multi-day happy hour into per-day objects.
+- NOT EVENTS — leave these out completely: a venue's opening hours or regular service ("Open daily 11:30–9", "Dinner Service", "Lunch Service", "Kitchen open until 10", "Winter Hours"), and a room or space simply being open ("Tasting Room", "Rooftop Bar", "Patio open Fri–Sun", "The Cafe"). Something is an event only if there is something specific to do, see or get at that time beyond the place being open. If the page gives only hours and a description of the venue, return [].
+- HAPPY HOURS & drink/food specials (e.g. "$1 oysters Mon–Fri 3–6", "half-price apps weekdays"): return ONE object per venue with category:"Happy Hour", isRecurring:true, weekday EMPTY (even if it runs on specific days), startDate empty, recurrenceRule holding the full day schedule (e.g. "Mon–Fri 3–6 PM"), and description listing the actual deals. Do NOT split a multi-day happy hour into per-day objects. A general specials menu ("Daily Specials", "Weekly Specials") belongs in this same Happy Hour object, not in a separate event.
 - For ONE-TIME events with a specific date, set startDate and leave weekday empty.
 - YEAR: use the year printed on the page. For dates with only month+day — use ${year}; use ${parseInt(year) + 1} ONLY if that lands inside the window above, otherwise skip the event.
 - NEVER change a date's month or move a past date into the future. If the page is about a season or year that is already over (e.g. a summer ${year} series when today is ${today}), those events are finished — leave them out (return [] if that is everything on the page).
@@ -358,6 +359,7 @@ Carefully read the image and extract ALL visible events:
 Rules:
 - IMPORTANT — for events that repeat WEEKLY (e.g. "Every Tuesday"), return ONLY ONE object with isRecurring:true, weekday set (e.g. "Tuesday") and startDate EMPTY. Do NOT list out individual dates. Put the day(s) in recurrenceRule too, plus any end date shown (e.g. "Every Thursday through November 5").
 - NAMES: use the plain event name — no day-of-week prefix ("WEDNESDAYS: Trivia" → "Trivia").
+- NOT EVENTS — leave these out completely: opening hours or regular service ("Open daily 11:30–9", "Dinner Service", "Kitchen open until 10") and a room or space simply being open ("Tasting Room", "Patio open Fri–Sun"). Something is an event only if there is something specific to do, see or get at that time beyond the place being open.
 - HAPPY HOURS & drink/food specials: return ONE object per venue with category:"Happy Hour", isRecurring:true, weekday EMPTY, startDate empty, recurrenceRule holding the full day schedule (e.g. "Mon–Fri 3–6 PM"), and description listing the actual deals. Do NOT split a multi-day happy hour into per-day objects.
 - For ONE-TIME events with a specific date, set startDate and leave weekday empty.
 - YEAR: use the year shown. If only month+day is shown, use ${year}; use ${parseInt(year) + 1} ONLY if that lands inside the window above, otherwise skip it. Never change a date's month or move a past date into the future.
@@ -912,6 +914,70 @@ function isJunkName_(name) {
   return /^\s*(protected|private)\s*:/i.test((name || '').toString());
 }
 
+// ── Not events: when a place is open ────────────────────────────────────────
+// "Dinner Service", "Open Daily", "Winter Hours", "Tasting Room", "Rooftop Bar
+// — open from 1 PM" say when a venue is open, not that something is on. The
+// prompt tells Claude to leave them out; this catches the ones it returns
+// anyway. Only undated (weekly / ongoing) entries are checked: a one-off such
+// as "Christmas Eve Dinner Service" on a date is a real event.
+const DAY_WORD_ = '(?:mon|tues?|wed(?:nes)?|thu(?:rs)?|fri|sat(?:ur)?|sun)(?:day)?s?';
+const MEAL_WORD_ = '(?:breakfast|brunch|lunch|dinner)';
+const HOURS_NAME_RES_ = [
+  // "Dinner Service", "Lunch & Dinner Service", "Open Daily Service"
+  new RegExp('^(?:open\\s+)?(?:daily\\s+)?(?:' + MEAL_WORD_ + '|bar|kitchen|dining|food|table|counter|take-?out|takeaway|dine-?in|daily|regular|full|restaurant)' +
+             '(?:\\s*(?:&|and|/|\\+)\\s*(?:' + MEAL_WORD_ + '|bar|take-?out))?\\s+service$'),
+  // "Open Daily", "Open 7 Days", "Open for Lunch", "Now Open Thursday–Sunday"
+  new RegExp('^(?:we(?:\'re| are)\\s+|now\\s+)?open\\s+(?:daily|every\\s*day|year[\\s-]*round|7\\s+days|seven\\s+days|late|hours|' +
+             'for\\s+(?:the\\s+season|business|' + MEAL_WORD_ + '|dine|take|indoor|outdoor|coffee|drinks)|' + DAY_WORD_ + '\\b|\\d)'),
+  // "Hours", "Winter Hours", "Kitchen Hours", "Hours of Operation"
+  /^(?:(?:regular|business|opening|store|shop|restaurant|kitchen|bar|tasting\s+room|tap\s*room|winter|spring|summer|fall|autumn|holiday|seasonal|new|current|our)\s+)*hours(?:\s+of\s+operation)?$/,
+  // A bare room or space: "Tasting Room", "Rooftop Bar", "Patio Open"
+  /^(?:the\s+)?(?:tasting\s+room|dining\s+room|tap\s*room|rooftop\s+bar|beer\s+garden|bar|patio|restaurant|cafe|kitchen|lounge)(?:\s+(?:is\s+)?(?:now\s+)?open|\s+hours)?$/,
+];
+// Descriptions that say the place is open, or describe the venue itself
+const HOURS_DESC_RES_ = [
+  // "Open for coffee, lunch…", "Open daily", "Open rooftop bar service every day"
+  new RegExp('^open\\s+(?:for\\s+(?:' + MEAL_WORD_ + '|coffee|drinks|business|dine|take)|daily|every\\s*day|year[\\s-]*round|seven\\s+days|7\\s+days|' + DAY_WORD_ + '\\b|\\d|[a-z\\s]{0,30}\\bservice\\b)'),
+  // "…open for lunch and dinner service daily", "Tank Patio open Friday through Sunday"
+  new RegExp('\\bopen\\s+for\\s+' + MEAL_WORD_ + '\\b[^.]{0,40}\\bservice\\b'),
+  new RegExp('(?<!doors\\s)\\bopen\\s+' + DAY_WORD_ + '\\s*(?:through|thru|to|-|\\u2013|\\u2014|&|and)\\s*' + DAY_WORD_ + '\\b'),
+  // "Award-winning seafood restaurant with panoramic sunsets…"
+  /^(?:an?\s+|the\s+|our\s+)?(?:[\w'\u2019-]+[\s,&]+){0,6}?(?:restaurant|eatery|bistro|steakhouse)\s+(?:with|featuring|serving|offering|specializing|known|overlooking|located|on\s+the)\b/,
+  // "Waterfront bar overlooking Bluebill Cove"
+  /^(?:an?\s+|the\s+|our\s+)?(?:[\w'\u2019-]+[\s,&]+){0,6}?(?:bar|pub|tavern|cafe|tap\s*room|tasting\s+room)\s+(?:overlooking|located|on\s+the|with\s+(?:\w+\s+)?(?:views?|sunsets?))\b/,
+];
+
+// e: { name, category, startDate, description }
+function isOpeningHours_(e) {
+  if (!e || isoDate_(e.startDate)) return false;
+  const cat = (e.category || '').toString().trim().toLowerCase();
+  if (cat && cat !== 'food/drink' && cat !== 'other') return false; // music, trivia, happy hours… are never "hours"
+  const plain = function (v) { return (v || '').toString().toLowerCase().replace(/\u00e9/g, 'e').replace(/\s+/g, ' ').trim(); };
+  const name = plain(cleanName_(e.name)).replace(/[.!:]+$/, '');
+  const desc = plain(e.description);
+  for (let i = 0; i < HOURS_NAME_RES_.length; i++) if (HOURS_NAME_RES_[i].test(name)) return true;
+  for (let i = 0; i < HOURS_DESC_RES_.length; i++) if (HOURS_DESC_RES_[i].test(desc)) return true;
+  return false;
+}
+
+// A general specials menu ("Daily Specials", "Weekly Food Specials") belongs
+// with the happy hours, not in the daily event list.
+function isSpecialsMenu_(e) {
+  if (!e || isoDate_(e.startDate)) return false;
+  const name = (cleanName_(e.name) || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  return /^(?:(?:daily|nightly|weekly|monthly|rotating|food|drink|lunch|dinner|bar|&|and)\s+)*specials?$/.test(name);
+}
+
+// Applied to everything Claude returns, before it is counted or saved.
+function dropNonEvents_(events) {
+  return (events || []).filter(function (e) {
+    if (!e || !e.name || isJunkName_(e.name)) return false;
+    if (isOpeningHours_(e)) { Logger.log('  skipped (opening hours, not an event): ' + e.name); return false; }
+    if (isSpecialsMenu_(e) && (e.category || '') !== 'Happy Hour') e.category = 'Happy Hour';
+    return true;
+  });
+}
+
 function nameTokens_(name) {
   const all = norm_(cleanName_(name)).split(' ').filter(Boolean);
   const kept = all.filter(function (t) { return !STOP_WORDS_[t]; });
@@ -1075,7 +1141,7 @@ function writeEvents(approvedSheet, events, sourceUrl, submittedBy, index, locat
   for (const e of events) {
     if (!e || !e.name) continue;
     const name = cleanName_(e.name);
-    if (isJunkName_(e.name) || isJunkName_(name)) continue;
+    if (isJunkName_(e.name) || isJunkName_(name) || isOpeningHours_(e)) continue;
     const startDate = isoDate_(e.startDate);
     // Require a date OR a recurring flag (undated recurring → weekly / ongoing)
     if (!startDate && !e.isRecurring) continue;
@@ -1364,8 +1430,8 @@ function processNewSubmissionsLocked_(opts) {
         }
       }
 
-      // Members-only / password-protected leftovers don't count as events
-      allEvents = allEvents.filter(function (e) { return e && e.name && !isJunkName_(e.name); });
+      // Members-only leftovers and opening hours don't count as events
+      allEvents = dropNonEvents_(allEvents);
 
       if (allEvents.length === 0) {
         const noInput = !url && !imageValue;
