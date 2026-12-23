@@ -108,6 +108,8 @@ function mergeGroup(group: Event[]): Event {
     // If any copy says it repeats, it repeats
     isRecurring: group.some(e => e.isRecurring),
     recurrenceRule: pick('recurrenceRule'),
+    // The group is as fresh as its most recently checked copy
+    lastVerified: group.map(e => e.lastVerified ?? '').sort().pop() || best.lastVerified,
   };
 }
 

@@ -2,7 +2,7 @@
 
 import { Event } from '@/types/event';
 import { formatTime } from '@/lib/events';
-import { happyHourDays } from '@/lib/happyHour';
+import { happyHourDays, groupHappyHours, VenueDeals } from '@/lib/happyHour';
 
 const DAY_LETTERS = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 
@@ -35,21 +35,24 @@ function DayStrip({ days, today }: { days: number[]; today: number }) {
   );
 }
 
-function HappyHourCard({ event, today }: { event: Event; today: number }) {
-  const days = happyHourDays(event);
-  const onToday = days.includes(today);
-  const timeStr = [formatTime(event.startTime), formatTime(event.endTime)]
-    .filter(Boolean)
-    .join(' – ');
-  // Prefer the venue as the headline; fall back to the event name
-  const headline = event.venue || event.name;
-  const showName =
-    event.venue && event.name && !/^happy hour$/i.test(event.name.trim()) ? event.name : null;
+function latestVerified(deals: Event[]): string | null {
+  return deals.map(d => d.lastVerified ?? '').sort().pop() || null;
+}
+
+function VenueCard({ group, today }: { group: VenueDeals; today: number }) {
+  const { venue, deals } = group;
+  const first = deals[0];
+  const allDays = Array.from(new Set(deals.flatMap(d => happyHourDays(d)))).sort((x, y) => x - y);
+  const onToday = allDays.includes(today);
+  const single = deals.length === 1;
+  const source = deals.find(d => d.sourceLink)?.sourceLink;
+  const addedBy = deals.find(d => d.submittedBy)?.submittedBy;
+  const verified = latestVerified(deals);
 
   return (
     <article className="bg-white rounded-xl border border-stone-200 p-4 hover:border-teal-300 hover:shadow-sm transition-all">
       <div className="flex items-start justify-between gap-2 flex-wrap">
-        <h3 className="text-base font-semibold text-stone-900 leading-snug">{headline}</h3>
+        <h3 className="text-base font-semibold text-stone-900 leading-snug">{venue}</h3>
         <div className="flex items-center gap-2 shrink-0">
           {onToday && (
             <span className="text-xs font-semibold px-2 py-0.5 rounded-full bg-amber-100 text-amber-700">
@@ -62,32 +65,46 @@ function HappyHourCard({ event, today }: { event: Event; today: number }) {
         </div>
       </div>
 
-      <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-sm text-stone-500">
-        {showName && <span>{showName}</span>}
-        {showName && event.town && <span className="text-stone-400">·</span>}
-        {event.town && <span>{event.town}</span>}
-      </div>
+      {first.town && <div className="mt-1 text-sm text-stone-500">{first.town}</div>}
 
-      {(timeStr || event.recurrenceRule) && (
-        <div className="mt-1 text-sm text-stone-500">
-          {timeStr && <span>{timeStr}</span>}
-          {timeStr && event.recurrenceRule && <span className="text-stone-300 mx-1">·</span>}
-          {event.recurrenceRule && (
-            <span className="font-medium text-teal-700">{event.recurrenceRule}</span>
-          )}
-        </div>
-      )}
-
-      {event.description && (
-        <p className="mt-2 text-sm text-stone-600 leading-relaxed">{event.description}</p>
-      )}
+      <ul className={single ? 'mt-1' : 'mt-2 divide-y divide-stone-100'}>
+        {deals.map(d => {
+          const timeStr = [formatTime(d.startTime), formatTime(d.endTime)].filter(Boolean).join(' – ');
+          const showName = !(single && /^happy hour$/i.test(d.name.trim()));
+          const dealToday = !single && happyHourDays(d).includes(today);
+          return (
+            <li key={d.id} className={single ? '' : 'py-2 first:pt-0 last:pb-0'}>
+              {showName && (
+                <div className="text-sm font-semibold text-stone-800">
+                  {d.name}
+                  {dealToday && (
+                    <span className="ml-2 text-[11px] font-semibold px-1.5 py-0.5 rounded-full bg-amber-100 text-amber-700 align-middle">
+                      Today
+                    </span>
+                  )}
+                </div>
+              )}
+              {(timeStr || d.recurrenceRule) && (
+                <div className="text-sm text-stone-500">
+                  {timeStr && <span>{timeStr}</span>}
+                  {timeStr && d.recurrenceRule && <span className="text-stone-300 mx-1">·</span>}
+                  {d.recurrenceRule && <span className="font-medium text-teal-700">{d.recurrenceRule}</span>}
+                </div>
+              )}
+              {d.description && (
+                <p className="mt-0.5 text-sm text-stone-600 leading-relaxed">{d.description}</p>
+              )}
+            </li>
+          );
+        })}
+      </ul>
 
       <div className="mt-3 flex flex-wrap items-center gap-3">
-        <DayStrip days={days} today={today} />
+        <DayStrip days={allDays} today={today} />
         <div className="ml-auto flex items-center gap-3">
-          {event.sourceLink && (
+          {source && (
             <a
-              href={event.sourceLink}
+              href={source}
               target="_blank"
               rel="noopener noreferrer"
               className="text-xs font-semibold text-teal-600 hover:text-teal-800 transition-colors"
@@ -98,11 +115,11 @@ function HappyHourCard({ event, today }: { event: Event; today: number }) {
         </div>
       </div>
 
-      {(event.submittedBy || event.lastVerified) && (
+      {(addedBy || verified) && (
         <p className="mt-1.5 text-[11px] text-stone-400">
-          {event.submittedBy && <span>Added by {event.submittedBy}</span>}
-          {event.submittedBy && event.lastVerified && <span className="mx-1">·</span>}
-          {event.lastVerified && <span>Verified {event.lastVerified}</span>}
+          {addedBy && <span>Added by {addedBy}</span>}
+          {addedBy && verified && <span className="mx-1">·</span>}
+          {verified && <span>Verified {verified}</span>}
         </p>
       )}
     </article>
@@ -135,21 +152,22 @@ export default function HappyHourList({ happyHours, submitHref, areaName }: Prop
     );
   }
 
-  // Today's happy hours first, then alphabetical by venue
-  const sorted = [...happyHours].sort((a, b) => {
-    const aToday = happyHourDays(a).includes(today) ? 0 : 1;
-    const bToday = happyHourDays(b).includes(today) ? 0 : 1;
+  // One card per venue; venues with something on today first, then A–Z
+  const runsToday = (g: VenueDeals) => g.deals.some(d => happyHourDays(d).includes(today));
+  const sorted = groupHappyHours(happyHours).sort((a, b) => {
+    const aToday = runsToday(a) ? 0 : 1;
+    const bToday = runsToday(b) ? 0 : 1;
     if (aToday !== bToday) return aToday - bToday;
-    return (a.venue || a.name).localeCompare(b.venue || b.name);
+    return a.venue.localeCompare(b.venue);
   });
 
   return (
     <div className="flex flex-col gap-3">
       <p className="text-xs text-stone-400 px-1">
-        Happy hour deals change often — tap the source link to double-check before you go.
+        Happy hours and specials change often — tap the source link to double-check before you go.
       </p>
-      {sorted.map(e => (
-        <HappyHourCard key={e.id} event={e} today={today} />
+      {sorted.map(g => (
+        <VenueCard key={g.deals[0].id} group={g} today={today} />
       ))}
     </div>
   );

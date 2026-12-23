@@ -3,7 +3,8 @@ import { Event } from '@/types/event';
 // ─────────────────────────────────────────────────────────────────────────
 // Happy hour helpers — a "happy hour" is any event with category Happy Hour,
 // or one whose name/tags say so. They're pulled OUT of the normal event
-// timeline and shown on their own tab, one entry per venue.
+// timeline and shown on their own tab: one card per venue, listing each of
+// that venue's deals (its happy hour plus specials like "Taco Tuesday").
 // ─────────────────────────────────────────────────────────────────────────
 
 export function isHappyHour(e: Event): boolean {
@@ -70,4 +71,61 @@ export function happyHourDays(e: Event): number[] {
     if (days.length > 0) return days;
   }
   return [];
+}
+
+/** One venue's card on the Happy Hour tab. */
+export interface VenueDeals {
+  venue: string;
+  deals: Event[]; // the venue's happy hour first, then its specials in week order
+}
+
+/** A venue's older deals are hidden once they trail its newest check by this long. */
+const DEAL_STALE_GAP_DAYS = 45;
+
+const norm = (v: string | null | undefined) =>
+  (v ?? '').toLowerCase().replace(/&/g, ' and ').replace(/['’]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+
+// "Walt & Whitman Brewing" and "Walt and Whitman Brewing Company" are one venue
+const venueKey = (e: Event) =>
+  norm(e.venue || e.name).replace(/\b(company|co|inc|llc)\b/g, ' ').replace(/\s+/g, ' ').trim();
+
+const isGenericName = (name: string) => /^(happy hours?|specials?)\b/i.test(name.trim());
+
+const verifiedDay = (e: Event) =>
+  e.lastVerified && /^\d{4}-\d{2}-\d{2}/.test(e.lastVerified) ? e.lastVerified.slice(0, 10) : '';
+
+const dayGap = (a: string, b: string) =>
+  Math.round((Date.parse(b + 'T00:00:00Z') - Date.parse(a + 'T00:00:00Z')) / 86400000);
+
+/** Group happy-hour rows into one entry per venue, each with all of its deals. */
+export function groupHappyHours(events: Event[]): VenueDeals[] {
+  const groups = new Map<string, Event[]>();
+  for (const e of events) {
+    const key = venueKey(e);
+    const list = groups.get(key) ?? [];
+    if (!groups.has(key)) groups.set(key, list);
+    // The same deal read twice → keep the more recently checked copy
+    const same = list.findIndex(d => norm(d.name) === norm(e.name));
+    if (same === -1) list.push(e);
+    else if (verifiedDay(e) > verifiedDay(list[same])) list[same] = e;
+  }
+
+  const firstDay = (e: Event) => {
+    const d = happyHourDays(e).map(x => (x + 6) % 7); // Monday first
+    return d.length ? Math.min(...d) : 7;
+  };
+
+  return Array.from(groups.values()).map(list => {
+    const newest = list.map(verifiedDay).sort().pop() ?? '';
+    const fresh = list.filter(e => {
+      const v = verifiedDay(e);
+      return !v || !newest || dayGap(v, newest) <= DEAL_STALE_GAP_DAYS;
+    });
+    const deals = fresh.sort((a, b) => {
+      const ga = isGenericName(a.name) ? 0 : 1, gb = isGenericName(b.name) ? 0 : 1;
+      if (ga !== gb) return ga - gb;
+      return firstDay(a) - firstDay(b) || a.name.localeCompare(b.name);
+    });
+    return { venue: deals[0].venue || deals[0].name, deals };
+  });
 }

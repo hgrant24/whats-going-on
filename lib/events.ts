@@ -295,7 +295,8 @@ function byWhen(a: Event, b: Event): number {
  * Split one area's events into the three things a page shows:
  *  - dated:      everything with a date, soonest first
  *  - ongoing:    repeating events that can't be pinned to specific days
- *  - happyHours: one entry per venue, shown on their own tab
+ *  - happyHours: happy hours and food/drink specials, shown on their own tab
+ *                (grouped into one card per venue there)
  */
 export function splitForDisplay(events: Event[]): { dated: Event[]; ongoing: Event[]; happyHours: Event[] } {
   const happyHours: Event[] = [];
@@ -310,7 +311,7 @@ export function splitForDisplay(events: Event[]): { dated: Event[]; ongoing: Eve
       rest.push(e);
       continue;
     }
-    const key = `${norm(e.venue || e.name)}`;
+    const key = `${norm(e.venue || e.name)}|${norm(e.name)}`;
     if (seen.has(key)) continue;
     seen.add(key);
     happyHours.push(e);
