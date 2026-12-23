@@ -306,6 +306,7 @@ Rules:
 - SKIP password-protected or members-only placeholder entries (titles starting "Protected:" or "Private:").
 - NOT EVENTS — leave these out completely: a venue's opening hours or regular service ("Open daily 11:30–9", "Dinner Service", "Lunch Service", "Kitchen open until 10", "Winter Hours"), and a room or space simply being open ("Tasting Room", "Rooftop Bar", "Patio open Fri–Sun", "The Cafe"). Something is an event only if there is something specific to do, see or get at that time beyond the place being open. If the page gives only hours and a description of the venue, return [].
 - HAPPY HOURS & drink/food specials (e.g. "$1 oysters Mon–Fri 3–6", "half-price apps weekdays"): return ONE object per venue with category:"Happy Hour", isRecurring:true, weekday EMPTY (even if it runs on specific days), startDate empty, recurrenceRule holding the full day schedule (e.g. "Mon–Fri 3–6 PM"), and description listing the actual deals. Do NOT split a multi-day happy hour into per-day objects. A general specials menu ("Daily Specials", "Weekly Specials") belongs in this same Happy Hour object, not in a separate event.
+- WEEKLY FOOD & DRINK DEALS with their own name ("Taco Tuesday", "Wing Night", "Kids Eat Free", "$10 Burger Mondays", "BOGO Wednesdays") are also category:"Happy Hour" — never "Food/Drink". Give each its own object: isRecurring:true, startDate empty, the day(s) in recurrenceRule, the deal and price in description. "Food/Drink" is only for things that happen (food trucks, tastings, ticketed dinners, brunch with live music), not for a price on the menu.
 - For ONE-TIME events with a specific date, set startDate and leave weekday empty.
 - YEAR: use the year printed on the page. For dates with only month+day — use ${year}; use ${parseInt(year) + 1} ONLY if that lands inside the window above, otherwise skip the event.
 - NEVER change a date's month or move a past date into the future. If the page is about a season or year that is already over (e.g. a summer ${year} series when today is ${today}), those events are finished — leave them out (return [] if that is everything on the page).
@@ -361,6 +362,7 @@ Rules:
 - NAMES: use the plain event name — no day-of-week prefix ("WEDNESDAYS: Trivia" → "Trivia").
 - NOT EVENTS — leave these out completely: opening hours or regular service ("Open daily 11:30–9", "Dinner Service", "Kitchen open until 10") and a room or space simply being open ("Tasting Room", "Patio open Fri–Sun"). Something is an event only if there is something specific to do, see or get at that time beyond the place being open.
 - HAPPY HOURS & drink/food specials: return ONE object per venue with category:"Happy Hour", isRecurring:true, weekday EMPTY, startDate empty, recurrenceRule holding the full day schedule (e.g. "Mon–Fri 3–6 PM"), and description listing the actual deals. Do NOT split a multi-day happy hour into per-day objects.
+- WEEKLY FOOD & DRINK DEALS with their own name ("Taco Tuesday", "Wing Night", "Kids Eat Free", "$10 Burger Mondays") are also category:"Happy Hour" — never "Food/Drink". Give each its own object: isRecurring:true, startDate empty, the day(s) in recurrenceRule, the deal and price in description.
 - For ONE-TIME events with a specific date, set startDate and leave weekday empty.
 - YEAR: use the year shown. If only month+day is shown, use ${year}; use ${parseInt(year) + 1} ONLY if that lands inside the window above, otherwise skip it. Never change a date's month or move a past date into the future.
 - Skip any one-time event whose date is before ${today}. ORDER the output soonest upcoming first.
@@ -968,12 +970,43 @@ function isSpecialsMenu_(e) {
   return /^(?:(?:daily|nightly|weekly|monthly|rotating|food|drink|lunch|dinner|bar|&|and)\s+)*specials?$/.test(name);
 }
 
+// A weekly food or drink deal ("Taco Tuesday", "Wing Night", "Kids Eat Free",
+// "$10 burger Mondays") is a special, not an event: it goes on the Happy Hour
+// tab. Things that happen (food trucks, tastings, brunch with music) are not
+// matched.
+const DEAL_FOOD_ = '(?:wings?|tacos?|pasta|steak|burgers?|pizza|prime\\s+rib|ribs?|lobster|oysters?|fish\\s+fry|mussels?|sushi|nachos?|burritos?|margaritas?|martinis?|pints?|mug\\s+club|raw\\s+bar)';
+const DEAL_NAME_RES_ = [
+  /\b(?:specials?|deals?|bogo|kids\s+eat\s+free|half[\s-]*(?:price|priced|off)|1\/2\s*(?:price|off)|\d+\s*%\s*off)\b/,
+  /\$\s?\d/,
+  new RegExp('\\b' + DEAL_FOOD_ + '\\s+(?:night|' + DAY_WORD_ + ')\\b'),
+  new RegExp('\\b' + DAY_WORD_ + '\\s+' + DEAL_FOOD_ + '\\b'),
+];
+const DEAL_DESC_RES_ = [
+  /\$\s?\d/,
+  /\b(?:bogo|buy\s+(?:one|two|three|\d)\b[^.]{0,40}\bfree|get\s+(?:one|1|a)\b[^.]{0,30}\bfree|half[\s-]*(?:price|priced|off)|1\/2\s*(?:price|off)|\u00bd\s*(?:price|priced|off)|\d+\s*%\s*off|kids\s+eat\s+free|free\s+(?:entr[e\u00e9]e|meal|appetizer|app|dessert|pizza)|discount(?:ed)?)\b/,
+];
+const NOT_A_DEAL_RE_ = /\b(?:live\s+music|band|dj|trivia|bingo|karaoke|tasting|class|workshop|contest|pop[\s-]*up|food\s+trucks?|tickets?|reservations?\s+required)\b/;
+
+// e: { name, category, startDate, description }
+function isFoodDeal_(e) {
+  if (!e || isoDate_(e.startDate)) return false;
+  const cat = (e.category || '').toString().trim().toLowerCase();
+  if (cat && cat !== 'food/drink' && cat !== 'other') return false;
+  const name = (cleanName_(e.name) || '').toLowerCase().replace(/\s+/g, ' ').trim();
+  const desc = (e.description || '').toString().toLowerCase().replace(/\s+/g, ' ').trim();
+  if (NOT_A_DEAL_RE_.test(name + ' ' + desc)) return false;
+  for (let i = 0; i < DEAL_NAME_RES_.length; i++) if (DEAL_NAME_RES_[i].test(name)) return true;
+  if (cat === 'other') return false; // a price in the description of an "Other" entry is usually an entry fee
+  for (let i = 0; i < DEAL_DESC_RES_.length; i++) if (DEAL_DESC_RES_[i].test(desc)) return true;
+  return false;
+}
+
 // Applied to everything Claude returns, before it is counted or saved.
 function dropNonEvents_(events) {
   return (events || []).filter(function (e) {
     if (!e || !e.name || isJunkName_(e.name)) return false;
     if (isOpeningHours_(e)) { Logger.log('  skipped (opening hours, not an event): ' + e.name); return false; }
-    if (isSpecialsMenu_(e) && (e.category || '') !== 'Happy Hour') e.category = 'Happy Hour';
+    if ((isSpecialsMenu_(e) || isFoodDeal_(e)) && (e.category || '') !== 'Happy Hour') e.category = 'Happy Hour';
     return true;
   });
 }
